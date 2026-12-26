@@ -105,6 +105,8 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 本分支增加了可在运行时切换的 GPU 渲染后端；**默认仍是原来的 CPU 软件光栅化**，因此“极低占用 / 0 VRAM”的默认路径不变。
 
+> **⚠️ 重要：GPU 模式没有做任何性能优化。在 AMD Radeon RX 6750 GRE 上实测只能跑到约 50 FPS。** 当前 GPU 后端只用于验证 Direct2D 1.1 + DirectComposition 渲染链路，CPU 侧几何处理仍是瓶颈；不要期待它比默认 CPU 路径更快。如果在意帧率、内存或功耗，请使用默认的 CPU 渲染（或 `--renderer=cpu`）。
+
 **启用方式**
 
 ```powershell
@@ -139,7 +141,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 **性能与注意事项**
 
-- 实测（RX 6750 GRE，`--bench 2`）：CPU 后端约 2.25 ms/帧、私有内存约 4.3 MB / 工作集约 3.4 MB；GPU 后端约 10 ms/帧的 **CPU 侧**耗时、私有内存约 33 MB / 工作集约 14 MB。GPU 承担了填充/描边/合成，但 Direct2D 仍需在 CPU 侧为每帧变化的矢量路径做几何处理，因此小窗口场景下 CPU 开销反而高于高度优化的软件光栅化路径（实现前的分析中已说明这一点）。
+- **GPU 模式未做性能优化**：在 RX 6750 GRE 上实际使用只能跑到约 **50 FPS**。`--bench 2` 实测：CPU 后端约 2.25 ms/帧、私有内存约 4.3 MB / 工作集约 3.4 MB；GPU 后端约 9.6–10 ms/帧的 **CPU 侧**耗时、私有内存约 33 MB / 工作集约 14 MB。GPU 承担了填充/描边/合成，但 Direct2D 仍需在 CPU 侧为每帧变化的矢量路径做几何处理，因此小窗口场景下 CPU 开销反而高于高度优化的软件光栅化路径（实现前的分析中已说明这一点）。
 - 显存占用从默认的 0 增加到数 MB（3 个合成交换链的背缓冲 + D2D 资源）。
 - 仅使用 Win10/11 系统自带的 `d3d11.dll / d2d1.dll / dxgi.dll / dcomp.dll`，无第三方运行时依赖；MSVC `build.ps1` 通过 `#pragma comment(lib, ...)` 自动链接；MinGW 需额外链接 `-ld3d11 -ld2d1 -ldxgi -ldcomp -ldxguid -luuid`。
 - 远程桌面、虚拟机或无硬件 GPU 时会初始化失败并回退 CPU。GPU 后端目前是实验性实现，如遇画面异常、置顶/穿透问题请使用 `--renderer=cpu`。
