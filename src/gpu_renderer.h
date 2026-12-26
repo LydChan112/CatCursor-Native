@@ -143,10 +143,15 @@ public:
             return false;
         }
 
-        DWORD ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
-                   WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        // WS_EX_TRANSPARENT only gives cross-process click-through on a layered window; without
+        // WS_EX_LAYERED the WM_NCHITTEST HTTRANSPARENT answer only defers to windows of the same
+        // thread, which made the GPU overlay swallow every click. Setting LWA_ALPHA=255 is required
+        // for the layered style; the DirectComposition visual still supplies per-pixel alpha.
+        DWORD ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+                   WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         hwnd_ = CreateWindowExW(ex, className, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, hInst, nullptr);
         if (!hwnd_) { destroy(); return false; }
+        SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
         if (FAILED(rt_->dcomp->CreateTargetForHwnd(hwnd_, TRUE, dcompTarget_.put())) || !dcompTarget_) {
             destroy();
             return false;

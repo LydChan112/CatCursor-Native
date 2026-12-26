@@ -131,7 +131,8 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 - `src/canvas2d.h`：路径构建、变换、样式与曲线扁平化仍在 CPU；`fill / stroke / clip / clear / save-restore` 可通过 `GpuCanvasApi` 委托给 GPU 后端（CPU 分支完全保留）。
 - `src/gpu_renderer.h`：
   - `GpuRuntime`：D3D11 硬件设备、DXGI Factory2、Direct2D 1.1 设备、DirectComposition 设备。
-  - `GpuSprite`：每个窗口一个 D2D 设备上下文 + 合成交换链（`CreateSwapChainForComposition`，`DXGI_ALPHA_MODE_PREMULTIPLIED`，`WS_EX_NOREDIRECTIONBITMAP` 窗口），保留每像素透明、点击穿透、不抢焦点、置顶。
+  - `GpuSprite`：每个窗口一个 D2D 设备上下文 + 合成交换链（`CreateSwapChainForComposition`，`DXGI_ALPHA_MODE_PREMULTIPLIED`），保留每像素透明、不抢焦点、置顶。
+  - **跨进程点击穿透**：合成窗口使用 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，并调用 `SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)`。仅靠 `WM_NCHITTEST` 返回 `HTTRANSPARENT` 只对同一线程的窗口生效，会让 GPU 窗口吞掉发往其他进程的点击；`WS_EX_LAYERED + WS_EX_TRANSPARENT` 才是跨进程穿透的关键。
   - 填充：非零环绕的 D2D `FillGeometry`；描边：圆角端点/连接、线宽按 Canvas2D 的缩放因子换算；裁剪：`PushLayer` 几何遮罩。
   - 红点叠加层仍是 CPU 一次性生成纹理，再上传为 D2D 位图；不会每帧重新生成。
 - `src/main.cpp`：`SpriteWindow` 在 CPU `LayeredSprite` 与 GPU `GpuSprite` 之间切换；`--renderer` 解析与自动回退；`--bench` 可指定渲染后端并在 `bench.log` 中标记。
