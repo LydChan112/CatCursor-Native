@@ -61,6 +61,10 @@ constexpr UINT IDM_DOT_BLOOM      = 1033;
 constexpr UINT IDM_DOT_OUTLINE    = 1034;
 constexpr UINT IDM_AUTO_FS        = 1035;
 constexpr UINT IDM_AUTOSTART      = 1036;
+constexpr UINT IDM_LAG_NONE       = 1041;
+constexpr UINT IDM_LAG_SHORT      = 1042;
+constexpr UINT IDM_LAG_MED        = 1043;
+constexpr UINT IDM_LAG_LONG       = 1044;
 constexpr UINT IDM_TOGGLE         = 1020;
 constexpr UINT IDM_EXIT           = 1021;
 
@@ -593,6 +597,7 @@ struct App {
     int sizeVal = 78; // 55, 78, 116
     int fpsCap = 0;   // 0 = auto (up to monitor Hz, adaptive 30Hz calm), 60, 30
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
+    int followLagMs = 0; // extra follow-target smoothing: 0 / 120 / 260 / 450 ms
     bool autoPauseFullscreen = true;
     bool userPaused = false;
     bool autoPaused = false;
@@ -691,6 +696,10 @@ struct App {
             if (f >> ro && (ro == 0 || ro == 1)) {
                 redDotOutline = (ro != 0);
             }
+            int fl = 0;
+            if (f >> fl && (fl == 0 || fl == 120 || fl == 260 || fl == 450)) {
+                followLagMs = fl;
+            }
         }
     }
 
@@ -703,7 +712,8 @@ struct App {
         f << coatStr << "\n"
           << sizeVal << "\n" << fpsCap << "\n" << static_cast<int>(cursorStyle) << "\n"
           << (autoPauseFullscreen ? 1 : 0) << "\n"
-          << (redDotBloom ? 1 : 0) << "\n" << (redDotOutline ? 1 : 0) << "\n";
+          << (redDotBloom ? 1 : 0) << "\n" << (redDotOutline ? 1 : 0) << "\n"
+          << followLagMs << "\n";
     }
 
     void hideRedDotOverlay() {
@@ -923,6 +933,17 @@ struct App {
             AppendMenuW(curMenu, MF_STRING | (redDotOutline ? MF_CHECKED : MF_UNCHECKED), IDM_DOT_OUTLINE, L"红点描边");
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(curMenu), L"指针样式");
         }
+        HMENU lagMenu = CreatePopupMenu();
+        if (lagMenu) {
+            auto addLag = [&](UINT id, int ms, const wchar_t* label) {
+                AppendMenuW(lagMenu, MF_STRING | (followLagMs == ms ? MF_CHECKED : MF_UNCHECKED), id, label);
+            };
+            addLag(IDM_LAG_NONE,  0,   L"关闭");
+            addLag(IDM_LAG_SHORT, 120, L"短 (120 ms)");
+            addLag(IDM_LAG_MED,   260, L"中 (260 ms)");
+            addLag(IDM_LAG_LONG,  450, L"长 (450 ms)");
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(lagMenu), L"跟随延迟");
+        }
         HMENU fpsMenu = CreatePopupMenu();
         if (fpsMenu) {
             AppendMenuW(fpsMenu, MF_STRING | (fpsCap == 0  ? MF_CHECKED : MF_UNCHECKED), IDM_FPS_AUTO, L"自动高刷 (推荐)");
@@ -981,6 +1002,7 @@ struct App {
         if (!ctrl) {
             ctrl = std::make_unique<cat::CatController>(dipX, dipY, sizeVal / 100.0, false);
             ctrl->setBounds(viewW, viewH);
+            ctrl->setFollowLagMs(static_cast<double>(followLagMs));
             lastTickMs = now - 16.0;
         }
     }
@@ -1399,6 +1421,18 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_app->invalidateRedDotTexture();
                         g_app->updateRedDotOverlay();
                         break;
+                    case IDM_LAG_NONE:
+                    case IDM_LAG_SHORT:
+                    case IDM_LAG_MED:
+                    case IDM_LAG_LONG: {
+                        int ms = (LOWORD(wp) == IDM_LAG_SHORT) ? 120
+                               : (LOWORD(wp) == IDM_LAG_MED)   ? 260
+                               : (LOWORD(wp) == IDM_LAG_LONG)  ? 450 : 0;
+                        g_app->followLagMs = ms;
+                        g_app->savePrefs();
+                        if (g_app->ctrl) g_app->ctrl->setFollowLagMs(static_cast<double>(ms));
+                        break;
+                    }
                     case IDM_AUTO_FS:
                         g_app->autoPauseFullscreen = !g_app->autoPauseFullscreen;
                         g_app->savePrefs();

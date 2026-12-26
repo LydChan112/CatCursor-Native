@@ -89,6 +89,14 @@ public:
         }
     }
 
+    // Extra first-order lag applied to the pointer-follow target (0 = original immediate target).
+    // The pointer position itself (hot point, click target, wand tip) stays current; only the
+    // point the cat chases is smoothed, so the cat visibly trails the red dot.
+    void setFollowLagMs(double ms) {
+        followLagMs_ = clamp(ms, 0.0, 1000.0);
+        if (followLagMs_ <= 0.0) followHas_ = false;
+    }
+
     void pointerMove(double x, double y, double nowMs) {
         if (!std::isfinite(x) || !std::isfinite(y)) return;
         x = clamp(x, 0.0, PA_);
@@ -121,6 +129,8 @@ public:
 
     void press(PawSide side, double x, double y, double nowMs) {
         pointerMove(x, y, nowMs);
+        // A click should always aim at the current pointer, not the delayed follow target.
+        followX_ = RA_.x; followY_ = RA_.y; followHas_ = true;
         IA_.active = false;
         zA_.reset();
         XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
@@ -354,8 +364,17 @@ public:
         bool uA = mq_ || (lV_ < qV_);
         bool AA = !mA_.active && shakeRes_.n >= 2 && !isTrick(pA_.name) && !IA_.active;
         if (mA_.active) mA_.off += ((mA_.on ? mA_.dy : 0.0) - mA_.off) * (1.0 - std::exp(-dt / 0.06));
-        double N = wq(RA_.x);
-        double O = Bq(RA_.y + (mA_.active ? mA_.off : 0.0));
+        double followPX = RA_.x, followPY = RA_.y;
+        if (followLagMs_ > 0.0) {
+            if (!followHas_) { followX_ = followPX; followY_ = followPY; followHas_ = true; }
+            double k = 1.0 - std::exp(-dt / (followLagMs_ / 1000.0));
+            followX_ += (followPX - followX_) * k;
+            followY_ += (followPY - followY_) * k;
+            followPX = followX_;
+            followPY = followY_;
+        }
+        double N = wq(followPX);
+        double O = Bq(followPY + (mA_.active ? mA_.off : 0.0));
         Vec2 H{E.first / GA_, E.second / (GA_ * DV)};
         Vec2 aA{N, O};
 
@@ -668,6 +687,8 @@ private:
     static constexpr double TUNE_RUN_ON = 185.0;
     static constexpr double TUNE_RUN_OFF = 130.0;
     static constexpr double TUNE_ROLL_QUIET = 0.16;
+    // Extra stand-off between the cat and the pointer, in design units (scales with cat size).
+    static constexpr double FOLLOW_GAP_EXTRA = 8.0;
 
     struct Vec2 { double x = 0, z = 0; };
     struct HistPt { double x, y, t; };
@@ -879,7 +900,8 @@ private:
         buildGait(ClipId::Walk, gaitWalk_);
         buildGait(ClipId::Run, gaitRun_);
 
-        oA_ = CatClips::REACH_Z + 1.8;
+        // Keep the cat a little farther from the pointer (and therefore from the red dot).
+        oA_ = CatClips::REACH_Z + 1.8 + FOLLOW_GAP_EXTRA;
         hitAt_ = CatClips::PAW_HIT;
         double sp0 = clips.eval(ClipId::Loading, 0.0).spinner.phase;
         double sp1 = clips.eval(ClipId::Loading, 0.02).spinner.phase;
@@ -1358,6 +1380,8 @@ private:
 
     // Pointer & shake state
     struct { double x = 0, y = 0, t = 0; bool hasT = false, seen = false; std::vector<HistPt> hist; } RA_;
+    double followLagMs_ = 0.0, followX_ = 0.0, followY_ = 0.0; // optional smoothed follow target
+    bool followHas_ = false;
     ShakeDetector shake_;
     ShakeResult shakeRes_;
     double lV_ = 0.0, eV_ = 0.0, MV_ = 0.0, M_ = 0.0;
