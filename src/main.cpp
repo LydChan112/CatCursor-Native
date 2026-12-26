@@ -46,10 +46,6 @@ constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
 constexpr UINT WM_APP_DOT_MOVE = WM_APP + 4;
 constexpr UINT WM_APP_REASSERT_TOP = WM_APP + 5;
 
-bool isOverlayPointerStyle(cat::CursorStyle style) {
-    return style == cat::CursorStyle::RedDot || style == cat::CursorStyle::Arrow;
-}
-
 constexpr UINT IDM_COAT_BLACK  = 1001;
 constexpr UINT IDM_COAT_ORANGE = 1002;
 constexpr UINT IDM_COAT_CALICO = 1003;
@@ -70,7 +66,6 @@ constexpr UINT IDM_LAG_NONE       = 1041;
 constexpr UINT IDM_LAG_SHORT      = 1042;
 constexpr UINT IDM_LAG_MED        = 1043;
 constexpr UINT IDM_LAG_LONG       = 1044;
-constexpr UINT IDM_CUR_ARROW      = 1045;
 constexpr UINT IDM_TOGGLE         = 1020;
 constexpr UINT IDM_EXIT           = 1021;
 
@@ -651,7 +646,6 @@ struct App {
     POINT redDotLastPos{};
     int redDotTexPx = 0;
     double redDotTexScale = -1.0;
-    cat::CursorStyle redDotTexStyle = cat::CursorStyle::CatnipWand; // texture kind drawn in dotWin
 
     // Red-dot appearance toggles (pointer style menu): bloom on by default, outline off by default.
     bool redDotBloom = true;
@@ -691,7 +685,7 @@ struct App {
             }
             int cs = 0;
             if (f >> cs && cs >= static_cast<int>(cat::CursorStyle::CatnipWand) &&
-                cs <= static_cast<int>(cat::CursorStyle::Arrow)) {
+                cs <= static_cast<int>(cat::CursorStyle::RedDot)) {
                 cursorStyle = static_cast<cat::CursorStyle>(cs);
             }
             int af = 1;
@@ -747,15 +741,14 @@ struct App {
             restoreCursor();
             return true;
         }
-        if (isOverlayPointerStyle(cursorStyle)) {
-            // The system cursor is always the transparent template; the visible red dot / mouse
-            // arrow is drawn by dotWin, which sits below the cat window so the cat's opaque pixels
-            // occlude it.
+        if (cursorStyle == cat::CursorStyle::RedDot) {
+            // The system cursor is always the transparent template; the visible dot is drawn by
+            // dotWin, which sits below the cat window so the cat's opaque pixels occlude it.
             redDotOverlayHidden = hidden;
             if (hidden) hideRedDotOverlay();
             if (!guardProc || WaitForSingleObject(guardProc, 0) == WAIT_OBJECT_0) return false;
             SetEvent(activeEvent);
-            redDotCursorApplied = cat::LaserCursor::apply(true, cat::CursorStyle::RedDot, 0, 0);
+            redDotCursorApplied = cat::LaserCursor::apply(true, cursorStyle, 0, 0);
             if (redDotCursorApplied && !hidden) updateRedDotOverlay();
             return redDotCursorApplied;
         }
@@ -770,7 +763,6 @@ struct App {
     void invalidateRedDotTexture() {
         redDotTexPx = 0;
         redDotTexScale = -1.0;
-        redDotTexStyle = cat::CursorStyle::CatnipWand;
     }
 
     // Re-assert the topmost band (above other always-on-top windows) while keeping the order
@@ -801,7 +793,7 @@ struct App {
     // move (via WM_APP_DOT_MOVE) and every frame; cheap no-op when nothing changed.
     void updateRedDotOverlay() {
         if (selfTest || closing || suspended || !drawn ||
-            !isOverlayPointerStyle(cursorStyle) || redDotOverlayHidden || dragging ||
+            cursorStyle != cat::CursorStyle::RedDot || redDotOverlayHidden || dragging ||
             !redDotCursorApplied) {
             hideRedDotOverlay();
             return;
@@ -811,24 +803,17 @@ struct App {
         updateMonitorFor(pt);
         int px = std::max(24, static_cast<int>(std::lround(cat::LaserCursor::DOT_BOX_DIP * dpiScale)));
         bool regenerated = false;
-        if (px != redDotTexPx || dpiScale != redDotTexScale || !dotWin.bits() ||
-            cursorStyle != redDotTexStyle) {
+        if (px != redDotTexPx || dpiScale != redDotTexScale || !dotWin.bits()) {
             dotWin.ensureSize(px, px);
             if (!dotWin.bits()) return;
             std::memset(dotWin.bits(), 0, static_cast<size_t>(px) * px * 4);
             auto& dc = dotWin.canvas();
             dc.resetState();
-            const double unit = static_cast<double>(px) / cat::LaserCursor::DOT_BOX_DIP;
-            if (cursorStyle == cat::CursorStyle::Arrow) {
-                const double dotSolid = 2.0 * (redDotOutline ? cat::LaserCursor::DOT_OUTLINE_R
-                                                             : cat::LaserCursor::DOT_BODY_R);
-                cat::LaserCursor::drawMouseArrow(dc, 0.0, 0.0, unit, dotSolid);
-            } else {
-                cat::LaserCursor::drawRedDot(dc, 0.0, 0.0, unit, redDotBloom, redDotOutline);
-            }
+            cat::LaserCursor::drawRedDot(dc, 0.0, 0.0,
+                                         static_cast<double>(px) / cat::LaserCursor::DOT_BOX_DIP,
+                                         redDotBloom, redDotOutline);
             redDotTexPx = px;
             redDotTexScale = dpiScale;
-            redDotTexStyle = cursorStyle;
             regenerated = true;
         }
         bool wasVisible = dotWin.visible();
@@ -970,7 +955,6 @@ struct App {
         if (curMenu) {
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::CatnipWand   ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_CATNIP, L"绿色逗猫棒");
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::RedDot       ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_REDDOT, L"红点");
-            AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::Arrow        ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_ARROW,  L"鼠标指针");
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::SystemNative ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_NATIVE, L"保留系统指针");
             AppendMenuW(curMenu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(curMenu, MF_STRING | (redDotBloom   ? MF_CHECKED : MF_UNCHECKED), IDM_DOT_BLOOM,   L"红点泛光");
@@ -1350,7 +1334,7 @@ LRESULT CALLBACK mouseHookProc(int code, WPARAM wParam, LPARAM lParam) {
             // Wake the overlay immediately so the red dot tracks the pointer even when the cat
             // animation is idling at 30 Hz. Coalesce: one queued move message fetches the latest
             // cursor position when it is handled.
-            if (isOverlayPointerStyle(g_app->cursorStyle) && !g_app->redDotMovePosted) {
+            if (g_app->cursorStyle == cat::CursorStyle::RedDot && !g_app->redDotMovePosted) {
                 if (PostMessageW(g_app->msgHwnd, WM_APP_DOT_MOVE, 0, 0)) {
                     g_app->redDotMovePosted = true;
                 }
@@ -1453,11 +1437,6 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         break;
                     case IDM_CUR_REDDOT:
                         g_app->cursorStyle = cat::CursorStyle::RedDot;
-                        g_app->savePrefs();
-                        if (!g_app->suspended && g_app->drawn) g_app->applyCursor(g_app->dragging);
-                        break;
-                    case IDM_CUR_ARROW:
-                        g_app->cursorStyle = cat::CursorStyle::Arrow;
                         g_app->savePrefs();
                         if (!g_app->suspended && g_app->drawn) g_app->applyCursor(g_app->dragging);
                         break;
@@ -1698,31 +1677,6 @@ int runRenderRedDot(const std::wstring& outPath) {
     return savePremulBgraAsPng(outPath, c.pixels(), W, H, false) ? 0 : 1;
 }
 
-int runRenderArrow(const std::wstring& outPath) {
-    // 2 cells (light/dark) at 8x zoom; each shows the red dot core and the mouse arrow side by side
-    // at the same scale, so their overall sizes can be compared visually.
-    constexpr int CELL = 256;
-    constexpr int W = CELL * 2, H = CELL;
-    cat::Canvas2D c;
-    c.resize(W, H, nullptr);
-    c.clear();
-
-    for (int col = 0; col < 2; ++col) {
-        double x0 = col * CELL;
-        bool dark = (col == 1);
-        c.setFillStyle(dark ? cat::RGBA::fromHex(0x2B2D30) : cat::RGBA::fromHex(0xF3F4F6));
-        c.beginPath();
-        c.moveTo(x0, 0); c.lineTo(x0 + CELL, 0); c.lineTo(x0 + CELL, CELL); c.lineTo(x0, CELL);
-        c.closePath(); c.fill();
-
-        const double s = 8.0;
-        cat::LaserCursor::drawRedDot(c, x0 + 78.0 - 16.0 * s, 128.0 - 16.0 * s, s, false, false);
-        cat::LaserCursor::drawMouseArrow(c, x0 + 170.0 - 16.0 * s, 128.0 - 16.0 * s, s,
-                                         cat::LaserCursor::DOT_BODY_R * 2.0);
-    }
-    return savePremulBgraAsPng(outPath, c.pixels(), W, H, false) ? 0 : 1;
-}
-
 int runSelfTest(HINSTANCE hInst) {
     App app;
     app.hInst = hInst;
@@ -1855,18 +1809,6 @@ int runSelfTest(HINSTANCE hInst) {
                           !(oa == 255 && orr >= 230 && org >= 230 && orb >= 225);
     }
 
-    // The mouse-arrow pointer must rasterize at the red dot's scale with its tip at the hotspot.
-    bool arrowOk = false;
-    {
-        cat::Canvas2D ca;
-        ca.resize(48, 48, nullptr);
-        ca.clear();
-        cat::LaserCursor::drawMouseArrow(ca, 0.0, 0.0, 48.0 / 32.0, cat::LaserCursor::DOT_BODY_R * 2.0);
-        uint32_t inside = ca.pixels()[27 * 48 + 25]; // ~ (1, 2) DIP from the tip: inside the arrow
-        uint32_t outside = ca.pixels()[40 * 48 + 40]; // well outside the arrow
-        arrowOk = (((inside >> 24) & 0xFFu) >= 200) && (((outside >> 24) & 0xFFu) == 0);
-    }
-
     // Verify fullscreen detection (borderless fullscreen -> true, normal window & sprite window -> false)
     bool fsTestOk = !isWindowFullscreen(app.catWin.hwnd());
     {
@@ -1906,14 +1848,13 @@ int runSelfTest(HINSTANCE hInst) {
         << " fs_detect=" << (fsTestOk ? "true" : "false")
         << " reddot_ok=" << (redDotOk ? "true" : "false")
         << " reddot_outline_ok=" << (redDotOutlineOk ? "true" : "false")
-        << " arrow_ok=" << (arrowOk ? "true" : "false")
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
         << " user_delta=" << static_cast<long>(usrAfter - usrBefore)
         << " private_kb=" << (pmc.PrivateUsage / 1024)
         << " working_set_kb=" << (pmc.WorkingSetSize / 1024)
         << "\n";
 
-    if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk || !redDotOk || !redDotOutlineOk || !arrowOk) return 3;
+    if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk || !redDotOk || !redDotOutlineOk) return 3;
     return 0;
 }
 
@@ -2026,11 +1967,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         std::wstring outPath = argv[2];
         freeArgs();
         return runRenderRedDot(outPath);
-    }
-    if (argc >= 3 && wcscmp(argv[1], L"--render-arrow") == 0) {
-        std::wstring outPath = argv[2];
-        freeArgs();
-        return runRenderArrow(outPath);
     }
     if (argc >= 2 && wcscmp(argv[1], L"--bench") == 0) {
         int sec = (argc >= 3) ? std::max(1, _wtoi(argv[2])) : 4;

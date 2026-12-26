@@ -13,15 +13,13 @@ namespace cat {
 enum class CursorStyle : int {
     CatnipWand   = 0, // 绿色逗猫棒（支持随鼠标移动 2D 弹性弯曲晃动）
     SystemNative = 1, // 保留系统原指针
-    RedDot       = 2, // 红色激光笔圆点（小圆点 + 泛光，可被小猫遮挡；热点位于正中心）
-    Arrow        = 3  // 鼠标箭头指针（与红点同尺寸，绘制在同一个叠加窗口里；热点位于箭头尖端）
+    RedDot       = 2  // 红色激光笔圆点（小圆点 + 泛光，可被小猫遮挡；热点位于正中心）
 };
 
 // Pure Win32 + software AA pointer cursors:
 //   CatnipWand -> green wire cat teaser wand with 2D elastic spring-bend cache
 //   RedDot     -> small flat red dot + soft bloom, drawn into a click-through overlay window
 //                 (the system cursor is a transparent template) so the cat window can occlude it
-//   Arrow      -> classic mouse arrow, same overall size as the red dot, same overlay window
 // Zero GDI+, zero VRAM, zero registry writes, zero per-frame bitmap re-rasterization once cached.
 // Click hotspot stays pixel-locked at the upper-left fluffy tip across all bend states!
 class LaserCursor {
@@ -353,48 +351,6 @@ public:
 
         // Flat, matte red dot: solid body only (no gloss/specular).
         discD(0.0, 0.0, DOT_BODY_R, 0xE8, 0x26, 0x2A, 1.0);
-    }
-
-    // Classic mouse arrow with its tip (hotspot) at (ox + DOT_CX*s, oy + DOT_CY*s).
-    // Overall height including the outline is `heightDip`; the default equals the red dot's
-    // solid diameter (DOT_BODY_R * 2), so the two pointer styles are the same size.
-    static void drawMouseArrow(Canvas2D& c, double ox, double oy, double unitScale,
-                               double heightDip = DOT_BODY_R * 2.0) {
-        if (!c.pixels() || unitScale <= 0.0 || heightDip <= 0.0) return;
-        const double outline = std::max(0.30, heightDip * 0.10);
-        const double H = std::max(0.2, heightDip - outline); // fill height; stroke brings it to heightDip
-
-        // Classic arrow outline (normalised: x 0..0.595, y 0..1 relative to the tip).
-        static constexpr double px[7] = {0.0, 0.0, 0.19, 0.33, 0.48, 0.33, 0.595};
-        static constexpr double py[7] = {0.0, 0.815, 0.63, 1.0, 0.926, 0.556, 0.556};
-
-        const double tipX = ox + DOT_CX * unitScale;
-        const double tipY = oy + DOT_CY * unitScale;
-        auto buildPath = [&]() {
-            c.beginPath();
-            for (int i = 0; i < 7; ++i) {
-                double x = px[i] * H, y = py[i] * H;
-                if (i == 0) c.moveTo(x, y);
-                else c.lineTo(x, y);
-            }
-            c.closePath();
-        };
-
-        c.save();
-        c.translate(tipX, tipY);
-        c.scale(unitScale, unitScale);
-
-        // Warm off-white fill with a dark outline so it reads on both light and dark desktops.
-        c.setFillStyle(RGBA::fromHex(0xF6F6F3));
-        buildPath();
-        c.fill();
-
-        c.setStrokeStyle(RGBA::fromHex(0x161616));
-        c.setLineWidth(outline);
-        buildPath();
-        c.stroke();
-
-        c.restore();
     }
 
     // Lazily cached hardware cursor bank so repeated bend states cost ZERO re-rasterization
