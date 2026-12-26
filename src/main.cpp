@@ -44,6 +44,7 @@ constexpr UINT WM_APP_TRAY  = WM_APP + 1;
 constexpr UINT WM_APP_MOUSE = WM_APP + 2;
 constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
 constexpr UINT WM_APP_DOT_MOVE = WM_APP + 4;
+constexpr UINT WM_APP_REASSERT_TOP = WM_APP + 5;
 
 constexpr UINT IDM_COAT_BLACK  = 1001;
 constexpr UINT IDM_COAT_ORANGE = 1002;
@@ -69,6 +70,8 @@ constexpr UINT IDM_TOGGLE         = 1020;
 constexpr UINT IDM_EXIT           = 1021;
 
 constexpr UINT_PTR IDT_FULLSCREEN_CHECK = 1;
+
+void CALLBACK topmostWinEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
 
 struct SpriteBox {
     double dipSize;
@@ -576,6 +579,7 @@ struct App {
     HINSTANCE hInst = nullptr;
     HWND msgHwnd = nullptr;
     HHOOK mouseHook = nullptr;
+    HWINEVENTHOOK topmostHook = nullptr;
     HANDLE activeEvent = nullptr;
     HANDLE guardProc = nullptr;
     HANDLE guardWaitThread = nullptr;
@@ -759,6 +763,30 @@ struct App {
     void invalidateRedDotTexture() {
         redDotTexPx = 0;
         redDotTexScale = -1.0;
+    }
+
+    // Re-assert the topmost band (above other always-on-top windows) while keeping the order
+    // dot < cat < yarn so the cat still occludes the red dot.
+    void reassertTopmost() {
+        if (selfTest || closing || suspended) return;
+        if (dotWin.visible()) dotWin.ensureTopmost();
+        catWin.ensureTopmost();
+        if (yarnActive) yarnWin.ensureTopmost();
+    }
+
+    void installTopmostHook() {
+        if (!topmostHook) {
+            topmostHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+                                          topmostWinEventProc, 0, 0,
+                                          WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        }
+    }
+
+    void uninstallTopmostHook() {
+        if (topmostHook) {
+            UnhookWinEvent(topmostHook);
+            topmostHook = nullptr;
+        }
     }
 
     // Paints / positions the red-dot overlay at the real cursor position. Called on every mouse
@@ -1206,12 +1234,11 @@ struct App {
             }
         }
 
-        // Periodically reaffirm topmost Z-order: dot (bottom) < cat < yarn (top).
-        if (now - lastTopmostMs > 1500.0) {
+        // Periodically reaffirm topmost Z-order (dot < cat < yarn); a foreground-change hook
+        // additionally re-raises immediately whenever another window is activated.
+        if (now - lastTopmostMs > 300.0) {
             lastTopmostMs = now;
-            if (dotWin.visible()) dotWin.ensureTopmost();
-            catWin.ensureTopmost();
-            if (yarnActive) yarnWin.ensureTopmost();
+            reassertTopmost();
         }
 
         if (!drawn) {
@@ -1295,6 +1322,12 @@ struct App {
     }
 };
 
+void CALLBACK topmostWinEventProc(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DWORD, DWORD) {
+    if (event == EVENT_SYSTEM_FOREGROUND && g_app && !g_app->selfTest && !g_app->closing && g_app->msgHwnd) {
+        PostMessageW(g_app->msgHwnd, WM_APP_REASSERT_TOP, 0, 0);
+    }
+}
+
 LRESULT CALLBACK mouseHookProc(int code, WPARAM wParam, LPARAM lParam) {
     if (code >= 0 && g_app && !g_app->suspended && !g_app->closing) {
         if (wParam == WM_MOUSEMOVE) {
@@ -1369,6 +1402,9 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app->redDotMovePosted = false;
                 g_app->updateRedDotOverlay();
             }
+            return 0;
+        case WM_APP_REASSERT_TOP:
+            if (g_app) g_app->reassertTopmost();
             return 0;
         case WM_APP_GUARD_DEAD:
             if (g_app && !g_app->closing) {
@@ -2026,6 +2062,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     // Windows 11 hides new tray icons in the "^" overflow; ask the shell to show ours on the taskbar.
     HANDLE promoteThread = CreateThread(nullptr, 0, promoteTrayIconProc, nullptr, 0, nullptr);
     if (promoteThread) CloseHandle(promoteThread);
+    app.installTopmostHook();
     SetTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK, 500, nullptr);
 
     // High-resolution waitable timer (Windows 10 1803+ / Windows 11)
@@ -2099,6 +2136,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
     if (app.waitTimer) { CancelWaitableTimer(app.waitTimer); CloseHandle(app.waitTimer); }
     app.uninstallMouseHook();
+    app.uninstallTopmostHook();
     app.restoreCursor();
     cat::LaserCursor::cleanupCache();
     app.removeTrayIcon();
