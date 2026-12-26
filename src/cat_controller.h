@@ -688,7 +688,7 @@ private:
     static constexpr double TUNE_RUN_OFF = 130.0;
     static constexpr double TUNE_ROLL_QUIET = 0.16;
     // Extra stand-off between the cat and the pointer, in design units (scales with cat size).
-    static constexpr double FOLLOW_GAP_EXTRA = 8.0;
+    static constexpr double FOLLOW_GAP_EXTRA = 16.0;
 
     struct Vec2 { double x = 0, z = 0; };
     struct HistPt { double x, y, t; };
