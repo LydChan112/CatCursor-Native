@@ -97,6 +97,52 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 - **构建兼容**：`fstream` 宽路径改用 `.c_str()`、`LagCfg` 改为显式构造函数，源码同时兼容 MSVC 与 MinGW-w64；本次提交的 `CatCursor.exe` 使用 MinGW-w64 GCC 16.2 静态编译，仅依赖系统 DLL。
 - **新的验证手段**：`--self-test` 增加 `reddot_ok` 与 `reddot_outline_ok` 像素校验；`--render-reddot <png>` 渲染 8 倍放大预览图，按「泛光开/关 × 描边关/开」排列 4 种组合。
 - **`preferences.txt` 字段顺序**：猫色 / 尺寸 / 帧率上限 / 指针样式（0/1/2）/ 全屏自动静默 / 红点泛光（0/1）/ 红点描边（0/1）/ 跟随延迟（0、120、260、450 毫秒）。
+- **可切换 GPU 渲染（`gpu_cpu` 分支）**：新增 `--renderer=cpu|gpu|auto` 命令行选项，详见下一节；默认仍为 CPU，保持 0 VRAM。
+
+---
+
+## GPU 渲染后端（`gpu_cpu` 分支，实验性）
+
+本分支增加了可在运行时切换的 GPU 渲染后端；**默认仍是原来的 CPU 软件光栅化**，因此“极低占用 / 0 VRAM”的默认路径不变。
+
+**启用方式**
+
+```powershell
+# 默认：CPU 软件光栅化（0 VRAM）
+.\CatCursor.exe
+
+# 强制尝试 GPU：D3D11 硬件设备 + Direct2D 1.1 + DirectComposition
+.\CatCursor.exe --renderer=gpu
+
+# 优先 GPU，初始化失败时静默回退 CPU
+.\CatCursor.exe --renderer=auto
+
+# 显式 CPU
+.\CatCursor.exe --renderer=cpu
+```
+
+- `--renderer=gpu` 初始化失败时会弹窗提示并自动回退到 CPU；`--renderer=auto` 静默回退。
+- 也可以写成 `--renderer gpu`。
+- 子命令（`--self-test`、`--render-*`）不支持 GPU 参数，仍使用 CPU 路径；GPU 路径验证可用：
+  `.\CatCursor.exe --bench 2 --renderer=gpu`，`bench.log` 第一项为 `renderer=gpu` 时表示 GPU 后端生效。
+
+**实现结构**
+
+- `src/canvas2d.h`：路径构建、变换、样式与曲线扁平化仍在 CPU；`fill / stroke / clip / clear / save-restore` 可通过 `GpuCanvasApi` 委托给 GPU 后端（CPU 分支完全保留）。
+- `src/gpu_renderer.h`：
+  - `GpuRuntime`：D3D11 硬件设备、DXGI Factory2、Direct2D 1.1 设备、DirectComposition 设备。
+  - `GpuSprite`：每个窗口一个 D2D 设备上下文 + 合成交换链（`CreateSwapChainForComposition`，`DXGI_ALPHA_MODE_PREMULTIPLIED`，`WS_EX_NOREDIRECTIONBITMAP` 窗口），保留每像素透明、点击穿透、不抢焦点、置顶。
+  - 填充：非零环绕的 D2D `FillGeometry`；描边：圆角端点/连接、线宽按 Canvas2D 的缩放因子换算；裁剪：`PushLayer` 几何遮罩。
+  - 红点叠加层仍是 CPU 一次性生成纹理，再上传为 D2D 位图；不会每帧重新生成。
+- `src/main.cpp`：`SpriteWindow` 在 CPU `LayeredSprite` 与 GPU `GpuSprite` 之间切换；`--renderer` 解析与自动回退；`--bench` 可指定渲染后端并在 `bench.log` 中标记。
+
+**性能与注意事项**
+
+- 实测（RX 6750 GRE，`--bench 2`）：CPU 后端约 2.25 ms/帧、私有内存约 4.3 MB / 工作集约 3.4 MB；GPU 后端约 10 ms/帧的 **CPU 侧**耗时、私有内存约 33 MB / 工作集约 14 MB。GPU 承担了填充/描边/合成，但 Direct2D 仍需在 CPU 侧为每帧变化的矢量路径做几何处理，因此小窗口场景下 CPU 开销反而高于高度优化的软件光栅化路径（实现前的分析中已说明这一点）。
+- 显存占用从默认的 0 增加到数 MB（3 个合成交换链的背缓冲 + D2D 资源）。
+- 仅使用 Win10/11 系统自带的 `d3d11.dll / d2d1.dll / dxgi.dll / dcomp.dll`，无第三方运行时依赖；MSVC `build.ps1` 通过 `#pragma comment(lib, ...)` 自动链接；MinGW 需额外链接 `-ld3d11 -ld2d1 -ldxgi -ldcomp -ldxguid -luuid`。
+- 远程桌面、虚拟机或无硬件 GPU 时会初始化失败并回退 CPU。GPU 后端目前是实验性实现，如遇画面异常、置顶/穿透问题请使用 `--renderer=cpu`。
+- GPU 路径的 Canvas2D 光栅化细节（抗锯齿、裁剪层、描边）与 CPU 解析式 AA 不会逐像素相同，但绘制结果在验证中一致。
 
 ---
 

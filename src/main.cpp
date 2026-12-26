@@ -18,6 +18,7 @@
 #include "cat_controller.h"
 #include "yarn.h"
 #include "laser.h"
+#include "gpu_renderer.h"
 
 #include <algorithm>
 #include <atomic>
@@ -72,6 +73,18 @@ constexpr UINT IDM_EXIT           = 1021;
 constexpr UINT_PTR IDT_FULLSCREEN_CHECK = 1;
 
 void CALLBACK topmostWinEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+
+enum class RendererMode { Cpu, Gpu, Auto };
+
+std::unique_ptr<catgpu::GpuRuntime> createGpuRuntime(RendererMode mode, bool notifyFailure) {
+    if (mode == RendererMode::Cpu) return nullptr;
+    auto rt = catgpu::GpuRuntime::create();
+    if (!rt && notifyFailure && mode == RendererMode::Gpu) {
+        MessageBoxW(nullptr, L"GPU 渲染初始化失败，已回退到 CPU 渲染。", L"CatCursor",
+                    MB_OK | MB_ICONWARNING);
+    }
+    return rt;
+}
 
 struct SpriteBox {
     double dipSize;
@@ -490,6 +503,57 @@ private:
     cat::Canvas2D canvas_;
 };
 
+// Sprite window that uses either the original CPU LayeredSprite (UpdateLayeredWindow) or the
+// optional GPU GpuSprite (Direct2D + DirectComposition). The rest of the app only talks to this
+// common interface, so every rendering path stays available at runtime.
+class SpriteWindow {
+public:
+    bool create(HINSTANCE hInst, const wchar_t* className, catgpu::GpuRuntime* gpu = nullptr) {
+        if (gpu) {
+            gpuMode_ = true;
+            if (gpu_.create(hInst, className, gpu)) return true;
+            gpu_.destroy();
+            gpuMode_ = false;
+        }
+        return cpu_.create(hInst, className);
+    }
+
+    void ensureSize(int w, int h) {
+        if (gpuMode_) { gpu_.ensureSize(w, h); return; }
+        cpu_.ensureSize(w, h);
+    }
+
+    cat::Canvas2D& canvas() { return gpuMode_ ? gpu_.canvas() : cpu_.canvas(); }
+
+    bool present(int screenX, int screenY, uint8_t alpha = 255) {
+        return gpuMode_ ? gpu_.present(screenX, screenY, alpha)
+                        : cpu_.present(screenX, screenY, alpha);
+    }
+
+    void show() { if (gpuMode_) gpu_.show(); else cpu_.show(); }
+    void hide(bool freeBuffers = false) {
+        if (gpuMode_) gpu_.hide(freeBuffers); else cpu_.hide(freeBuffers);
+    }
+    void ensureTopmost() { if (gpuMode_) gpu_.ensureTopmost(); else cpu_.ensureTopmost(); }
+    void destroy() { if (gpuMode_) gpu_.destroy(); else cpu_.destroy(); }
+
+    HWND hwnd() const { return gpuMode_ ? gpu_.hwnd() : cpu_.hwnd(); }
+    int width() const { return gpuMode_ ? gpu_.width() : cpu_.width(); }
+    int height() const { return gpuMode_ ? gpu_.height() : cpu_.height(); }
+    uint32_t* bits() const { return gpuMode_ ? nullptr : cpu_.bits(); }
+    bool visible() const { return gpuMode_ ? gpu_.visible() : cpu_.visible(); }
+    bool isGpu() const { return gpuMode_; }
+
+    bool uploadTexture(const uint32_t* bgra, int w, int h) {
+        return gpuMode_ ? gpu_.uploadTexture(bgra, w, h) : false;
+    }
+
+private:
+    bool gpuMode_ = false;
+    LayeredSprite cpu_;
+    catgpu::GpuSprite gpu_;
+};
+
 // Lock-free SPSC ring for WH_MOUSE_LL events so the mouse hook never allocates or blocks
 struct MouseEventItem {
     UINT msg;
@@ -586,10 +650,12 @@ struct App {
     HANDLE waitTimer = nullptr;
     UINT taskbarCreatedMsg = 0;
 
+    std::unique_ptr<catgpu::GpuRuntime> gpuRuntime;
     cat::RasterScratch sharedScratch;
-    LayeredSprite catWin;
-    LayeredSprite yarnWin;
-    LayeredSprite dotWin; // red-dot pointer overlay (below catWin so the cat occludes it)
+    SpriteWindow catWin;
+    SpriteWindow yarnWin;
+    SpriteWindow dotWin; // pointer overlay (below catWin so the cat occludes it)
+    cat::Canvas2D dotCpuCanvas; // CPU texture generator for the GPU pointer overlay
     cat::CatRig rig;
     std::unique_ptr<cat::CatController> ctrl;
     cat::YarnBall yarn;
@@ -803,15 +869,25 @@ struct App {
         updateMonitorFor(pt);
         int px = std::max(24, static_cast<int>(std::lround(cat::LaserCursor::DOT_BOX_DIP * dpiScale)));
         bool regenerated = false;
-        if (px != redDotTexPx || dpiScale != redDotTexScale || !dotWin.bits()) {
-            dotWin.ensureSize(px, px);
-            if (!dotWin.bits()) return;
-            std::memset(dotWin.bits(), 0, static_cast<size_t>(px) * px * 4);
-            auto& dc = dotWin.canvas();
-            dc.resetState();
-            cat::LaserCursor::drawRedDot(dc, 0.0, 0.0,
-                                         static_cast<double>(px) / cat::LaserCursor::DOT_BOX_DIP,
-                                         redDotBloom, redDotOutline);
+        bool textureMissing = dotWin.isGpu() ? false : !dotWin.bits();
+        if (px != redDotTexPx || dpiScale != redDotTexScale || textureMissing) {
+            const double unit = static_cast<double>(px) / cat::LaserCursor::DOT_BOX_DIP;
+            if (dotWin.isGpu()) {
+                dotWin.ensureSize(px, px);
+                dotCpuCanvas.setScratch(&sharedScratch);
+                dotCpuCanvas.resize(px, px, nullptr);
+                dotCpuCanvas.resetState();
+                dotCpuCanvas.clear();
+                cat::LaserCursor::drawRedDot(dotCpuCanvas, 0.0, 0.0, unit, redDotBloom, redDotOutline);
+                if (!dotWin.uploadTexture(dotCpuCanvas.pixels(), px, px)) return;
+            } else {
+                dotWin.ensureSize(px, px);
+                if (!dotWin.bits()) return;
+                std::memset(dotWin.bits(), 0, static_cast<size_t>(px) * px * 4);
+                auto& dc = dotWin.canvas();
+                dc.resetState();
+                cat::LaserCursor::drawRedDot(dc, 0.0, 0.0, unit, redDotBloom, redDotOutline);
+            }
             redDotTexPx = px;
             redDotTexScale = dpiScale;
             regenerated = true;
@@ -1858,10 +1934,11 @@ int runSelfTest(HINSTANCE hInst) {
     return 0;
 }
 
-int runBench(HINSTANCE hInst, int seconds) {
+int runBench(HINSTANCE hInst, int seconds, RendererMode rm = RendererMode::Cpu) {
     App app;
     app.hInst = hInst;
     app.selfTest = true;
+    app.gpuRuntime = createGpuRuntime(rm, false);
 
     WNDCLASSW sc{};
     sc.lpfnWndProc = spriteWndProc;
@@ -1869,7 +1946,8 @@ int runBench(HINSTANCE hInst, int seconds) {
     sc.lpszClassName = L"CatCursorSpriteBench";
     RegisterClassW(&sc);
 
-    if (!app.catWin.create(hInst, sc.lpszClassName) || !app.yarnWin.create(hInst, sc.lpszClassName)) return 1;
+    if (!app.catWin.create(hInst, sc.lpszClassName, app.gpuRuntime.get()) ||
+        !app.yarnWin.create(hInst, sc.lpszClassName, app.gpuRuntime.get())) return 1;
 
     POINT center{GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2};
     app.updateMonitorFor(center);
@@ -1919,7 +1997,8 @@ int runBench(HINSTANCE hInst, int seconds) {
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
     std::ofstream log((getExeDir() + L"\\bench.log").c_str(), std::ios::trunc);
-    log << "frames=" << frames
+    log << "renderer=" << (app.catWin.isGpu() ? "gpu" : "cpu")
+        << " frames=" << frames
         << " avg_ms=" << avg
         << " p50_ms=" << p50
         << " p95_ms=" << p95
@@ -1939,6 +2018,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     auto freeArgs = [&]() { if (argv) LocalFree(argv); };
+
+    // --renderer=cpu|gpu|auto (also accepts "--renderer gpu"). Default: cpu (keeps the 0-VRAM path).
+    RendererMode rendererMode = RendererMode::Cpu;
+    for (int i = 1; i < argc; ++i) {
+        const wchar_t* a = argv[i];
+        const wchar_t* v = nullptr;
+        if (_wcsicmp(a, L"--renderer") == 0 && i + 1 < argc) v = argv[++i];
+        else if (_wcsicmp(a, L"--renderer=cpu") == 0) v = L"cpu";
+        else if (_wcsicmp(a, L"--renderer=gpu") == 0) v = L"gpu";
+        else if (_wcsicmp(a, L"--renderer=auto") == 0) v = L"auto";
+        if (!v) continue;
+        if (_wcsicmp(v, L"gpu") == 0) rendererMode = RendererMode::Gpu;
+        else if (_wcsicmp(v, L"auto") == 0) rendererMode = RendererMode::Auto;
+        else if (_wcsicmp(v, L"cpu") == 0) rendererMode = RendererMode::Cpu;
+    }
 
     if (argc >= 2 && wcscmp(argv[1], L"--restore") == 0) {
         freeArgs();
@@ -1971,7 +2065,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (argc >= 2 && wcscmp(argv[1], L"--bench") == 0) {
         int sec = (argc >= 3) ? std::max(1, _wtoi(argv[2])) : 4;
         freeArgs();
-        return runBench(hInst, sec);
+        return runBench(hInst, sec, rendererMode);
     }
     freeArgs();
 
@@ -1987,6 +2081,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app.hInst = hInst;
     app.loadPrefs();
     app.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
+
+    // Optional GPU backend: --renderer=gpu|auto (falls back to CPU on any initialization failure).
+    app.gpuRuntime = createGpuRuntime(rendererMode, true);
 
     DWORD selfPid = GetCurrentProcessId();
     std::wstring evName = activeEventName(selfPid);
@@ -2008,8 +2105,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     RegisterClassW(&sc);
 
     app.msgHwnd = CreateWindowExW(0, mc.lpszClassName, L"CatCursor", 0, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
-    if (!app.msgHwnd || !app.catWin.create(hInst, sc.lpszClassName) || !app.yarnWin.create(hInst, sc.lpszClassName) ||
-        !app.dotWin.create(hInst, sc.lpszClassName)) {
+    if (!app.msgHwnd || !app.catWin.create(hInst, sc.lpszClassName, app.gpuRuntime.get()) ||
+        !app.yarnWin.create(hInst, sc.lpszClassName, app.gpuRuntime.get()) ||
+        !app.dotWin.create(hInst, sc.lpszClassName, app.gpuRuntime.get())) {
         CloseHandle(hReady);
         CloseHandle(app.activeEvent);
         CloseHandle(mutex);

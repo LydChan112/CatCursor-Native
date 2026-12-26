@@ -67,10 +67,33 @@ struct RasterScratch {
     }
 };
 
-// Premultiplied BGRA32 software 2D vector canvas with exact analytic
-// scanline anti-aliasing (non-zero winding), lazy anti-aliased clip mask,
-// dirty-row clearing, and artifact-free round-cap/round-join stroking.
-// Zero GPU / zero VRAM / zero GDI+.
+// Backend hook for an optional GPU rasterizer (see gpu_renderer.h). The CPU software path is
+// used whenever gpu == nullptr. Path construction, transforms, style state and flattening stay in
+// Canvas2D; only fill / stroke / clip / clear / save-restore-layers are handed to the backend.
+struct GpuPoly {
+    const float* xy; // interleaved x,y pairs, already transformed to canvas pixels
+    int count;
+    bool closed;
+};
+
+class GpuCanvasApi {
+public:
+    virtual ~GpuCanvasApi() = default;
+    virtual void gpuReset() = 0;
+    virtual void gpuSave() = 0;
+    virtual void gpuRestore() = 0;
+    virtual void gpuClear() = 0;
+    virtual void gpuFill(const GpuPoly* polys, int count, RGBA color, double globalAlpha) = 0;
+    virtual void gpuStroke(const GpuPoly* polys, int count, RGBA color, double globalAlpha,
+                           double lineWidth) = 0;
+    virtual void gpuClip(const GpuPoly* polys, int count) = 0;
+    virtual int gpuWidth() const = 0;
+    virtual int gpuHeight() const = 0;
+};
+
+// Premultiplied BGRA32 2D vector canvas: exact analytic scanline AA (non-zero winding),
+// lazy AA clip mask, dirty-row clearing and round-cap/round-join stroking on the CPU;
+// an optional GPU backend can take over fill/stroke/clip/clear for the same path data.
 class Canvas2D {
 public:
     struct Mat2D {
@@ -107,7 +130,22 @@ public:
         sharedScratch_ = shared;
     }
 
+    // Attach a GPU backend. In GPU mode fill/stroke/clip/clear are delegated; pixels() becomes
+    // nullptr, so previews and pixel tests keep using the CPU path (gpu == nullptr).
+    void setGpuBackend(GpuCanvasApi* gpu, int w = 0, int h = 0) {
+        gpu_ = gpu;
+        width_ = w;
+        height_ = h;
+        if (gpu_) {
+            std::vector<uint32_t>().swap(ownedPixels_);
+            pixels_ = nullptr;
+        }
+    }
+    void setGpuSize(int w, int h) { width_ = w; height_ = h; }
+    bool isGpu() const { return gpu_ != nullptr; }
+
     void resize(int w, int h, uint32_t* externalPixels = nullptr) {
+        if (gpu_) { width_ = w; height_ = h; return; }
         width_ = w;
         height_ = h;
         stride_ = w + 2;
@@ -137,14 +175,17 @@ public:
     uint32_t* pixels() const { return pixels_; }
 
     void resetState() {
+        if (gpu_) gpu_->gpuReset();
         state_ = State{};
         stack_.clear();
         subpathCount_ = 0;
         curSub_ = -1;
     }
 
-    // Only zeroes rows that were touched on the previous frame!
+    // Only zeroes rows that were touched on the previous frame! In GPU mode the backend clears
+    // its target and starts a new draw frame.
     void clear() {
+        if (gpu_) { gpu_->gpuClear(); return; }
         if (!pixels_ || width_ <= 0 || height_ <= 0) return;
         if (dirtyMinY_ <= dirtyMaxY_) {
             int y0 = std::clamp(dirtyMinY_, 0, height_ - 1);
@@ -156,9 +197,13 @@ public:
         dirtyMaxY_ = -1;
     }
 
-    void save() { stack_.push_back(state_); }
+    void save() {
+        if (gpu_) gpu_->gpuSave();
+        stack_.push_back(state_);
+    }
     void restore() {
         if (!stack_.empty()) {
+            if (gpu_) gpu_->gpuRestore();
             state_ = stack_.back();
             stack_.pop_back();
         }
@@ -282,6 +327,12 @@ public:
     }
 
     void clip() {
+        if (gpu_) {
+            syncGpuPolys();
+            gpu_->gpuClip(gpuPolys_.data(), static_cast<int>(gpuPolys_.size()));
+            state_.clipActive = true;
+            return;
+        }
         if (width_ <= 0 || height_ <= 0) return;
         auto& sc = scratch();
         sc.ensureCover(stride_, height_);
@@ -312,6 +363,14 @@ public:
     }
 
     void fill() {
+        if (gpu_) {
+            double effAlpha = (state_.fillStyle.a / 255.0) * state_.globalAlpha;
+            if (effAlpha <= 1e-4) return;
+            syncGpuPolys();
+            gpu_->gpuFill(gpuPolys_.data(), static_cast<int>(gpuPolys_.size()),
+                          state_.fillStyle, state_.globalAlpha);
+            return;
+        }
         if (!pixels_ || width_ <= 0 || height_ <= 0) return;
         double effAlpha = (state_.fillStyle.a / 255.0) * state_.globalAlpha;
         if (effAlpha <= 1e-4) return;
@@ -326,6 +385,16 @@ public:
     }
 
     void stroke() {
+        if (gpu_) {
+            double effAlpha = (state_.strokeStyle.a / 255.0) * state_.globalAlpha;
+            if (effAlpha <= 1e-4) return;
+            double gpuWidth = state_.lineWidth * state_.mat.scaleFactor();
+            if (gpuWidth <= 0.002) return;
+            syncGpuPolys();
+            gpu_->gpuStroke(gpuPolys_.data(), static_cast<int>(gpuPolys_.size()),
+                            state_.strokeStyle, state_.globalAlpha, gpuWidth);
+            return;
+        }
         if (!pixels_ || width_ <= 0 || height_ <= 0) return;
         double effAlpha = (state_.strokeStyle.a / 255.0) * state_.globalAlpha;
         if (effAlpha <= 1e-4) return;
@@ -370,6 +439,19 @@ private:
     static constexpr float FLAT_TOL_SQ = 0.04f;
 
     RasterScratch& scratch() { return sharedScratch_ ? *sharedScratch_ : localScratch_; }
+
+    void syncGpuPolys() {
+        gpuPolys_.clear();
+        gpuPolys_.reserve(subpathCount_);
+        for (size_t i = 0; i < subpathCount_; ++i) {
+            const auto& sp = subpaths_[i];
+            if (sp.pts.empty()) continue;
+            gpuPolys_.push_back(GpuPoly{
+                reinterpret_cast<const float*>(sp.pts.data()),
+                static_cast<int>(sp.pts.size()),
+                sp.closed});
+        }
+    }
 
     void flattenQuad(float x0, float y0, float x1, float y1, float x2, float y2, int depth) {
         float mx = 0.5f * (x0 + x2) - x1;
@@ -584,6 +666,8 @@ private:
     int dirtyMinY_ = 0, dirtyMaxY_ = -1;
     uint32_t* pixels_ = nullptr;
     std::vector<uint32_t> ownedPixels_;
+    GpuCanvasApi* gpu_ = nullptr;
+    std::vector<GpuPoly> gpuPolys_;
     RasterScratch localScratch_;
     RasterScratch* sharedScratch_ = nullptr;
     State state_;
