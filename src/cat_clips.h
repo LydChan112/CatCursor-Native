@@ -162,7 +162,9 @@ private:
     };
 
     struct LagCfg {
-        double head = 0, earL = 0, earR = 0, tail = 0;
+        double head, earL, earR, tail;
+        LagCfg(double h = 0, double el = 0, double er = 0, double tl = 0)
+            : head(h), earL(el), earR(er), tail(tl) {}
         double forGroup(int grp) const {
             switch (grp) {
                 case 1: return head;

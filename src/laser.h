@@ -5,16 +5,21 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 namespace cat {
 
 enum class CursorStyle : int {
     CatnipWand   = 0, // 绿色逗猫棒（支持随鼠标移动 2D 弹性弯曲晃动）
-    SystemNative = 1  // 保留系统原指针
+    SystemNative = 1, // 保留系统原指针
+    RedDot       = 2  // 红色激光笔圆点（小圆点 + 泛光，可被小猫遮挡；热点位于正中心）
 };
 
-// Pure Win32 + software AA green wire cat teaser wand cursor with 2D elastic spring-bend cache.
+// Pure Win32 + software AA pointer cursors:
+//   CatnipWand -> green wire cat teaser wand with 2D elastic spring-bend cache
+//   RedDot     -> small glossy red bead + soft bloom, drawn into a click-through overlay window
+//                 (the system cursor is a transparent template) so the cat window can occlude it
 // Zero GDI+, zero VRAM, zero registry writes, zero per-frame bitmap re-rasterization once cached.
 // Click hotspot stays pixel-locked at the upper-left fluffy tip across all bend states!
 class LaserCursor {
@@ -37,6 +42,22 @@ public:
     // Fixed click hotspot at the leading upper-left edge of the fluffy pom (relative to canvas origin)
     static constexpr double HOT_X = ANCHOR_X - 1.4; // 9.1
     static constexpr double HOT_Y = ANCHOR_Y - 1.3; // 4.7
+
+    // Red laser-dot geometry inside the 32x32 DIP overlay/cursor canvas.
+    // The hotspot sits exactly at the dot centre so the click lands where the dot is drawn.
+    static constexpr double DOT_CX = 16.0;
+    static constexpr double DOT_CY = 16.0;
+    static constexpr double DOT_HOT_X = DOT_CX;
+    static constexpr double DOT_HOT_Y = DOT_CY;
+
+    // Small glossy bead + soft bloom (all radii in DIP, centred on DOT_CX/DOT_CY).
+    static constexpr double DOT_RING_R  = 3.50;  // warm off-white sticker ring
+    static constexpr double DOT_RIM_R   = 3.05;  // deep-red rim
+    static constexpr double DOT_BODY_R  = 2.70;  // bright red body
+    static constexpr double DOT_LIT_R   = 1.90;  // inner lit area
+    static constexpr double DOT_SPEC_R  = 0.65;  // specular highlight
+    static constexpr double DOT_BLOOM_R = 14.0;  // bloom fades out at this radius
+    static constexpr double DOT_BOX_DIP = 32.0;  // logical overlay box (hides all bloom tips)
 
     // SPI_SETCURSORS reloads the user's cursor scheme cleanly without touching registry.
     static bool restore() {
@@ -259,6 +280,79 @@ public:
         c.restore();
     }
 
+    // Draws the small glossy red bead centred on (ox + DOT_CX*s, oy + DOT_CY*s), with a smooth
+    // bloom glow. Works on premultiplied BGRA pixels already in the canvas (source-over), so the
+    // same routine serves both the transparent overlay window and the preview/self-test images.
+    // `s` is pixels per DIP; a DOT_BOX_DIP x DOT_BOX_DIP logical box must fit in the canvas.
+    static void drawRedDot(Canvas2D& c, double ox, double oy, double unitScale) {
+        if (!c.pixels() || unitScale <= 0.0) return;
+        const int W = c.width(), H = c.height();
+        const double s = unitScale;
+        const int x0 = std::max(0, static_cast<int>(std::floor(ox)));
+        const int y0 = std::max(0, static_cast<int>(std::floor(oy)));
+        const int x1 = std::min(W, static_cast<int>(std::ceil(ox + DOT_BOX_DIP * s)));
+        const int y1 = std::min(H, static_cast<int>(std::ceil(oy + DOT_BOX_DIP * s)));
+        const double cx = ox + DOT_CX * s;
+        const double cy = oy + DOT_CY * s;
+
+        auto div255 = [](uint32_t x) -> uint32_t { return (x + 128 + ((x + 128) >> 8)) >> 8; };
+        auto blend = [&](uint32_t& d, uint8_t r, uint8_t g, uint8_t b, double alpha) {
+            if (alpha <= 0.0) return;
+            uint32_t sa = static_cast<uint32_t>(std::clamp(alpha, 0.0, 1.0) * 255.0 + 0.5);
+            if (sa == 0) return;
+            uint32_t sr = div255(r * sa), sg = div255(g * sa), sb = div255(b * sa);
+            if (sa >= 255) {
+                d = (255u << 24) | (sr << 16) | (sg << 8) | sb;
+                return;
+            }
+            uint32_t inv = 255u - sa;
+            uint32_t da = sa + div255(((d >> 24) & 0xFFu) * inv);
+            uint32_t dr = sr + div255(((d >> 16) & 0xFFu) * inv);
+            uint32_t dg = sg + div255(((d >> 8) & 0xFFu) * inv);
+            uint32_t db = sb + div255((d & 0xFFu) * inv);
+            d = (std::min(255u, da) << 24) | (std::min(255u, dr) << 16) |
+                (std::min(255u, dg) << 8) | std::min(255u, db);
+        };
+        auto disc = [&](double ccx, double ccy, double rr, uint8_t r, uint8_t g, uint8_t b, double a) {
+            const double rad = rr * s;
+            const int bx0 = std::max(x0, static_cast<int>(std::floor(ccx - rad - 1.0)));
+            const int by0 = std::max(y0, static_cast<int>(std::floor(ccy - rad - 1.0)));
+            const int bx1 = std::min(x1, static_cast<int>(std::ceil(ccx + rad + 1.0)));
+            const int by1 = std::min(y1, static_cast<int>(std::ceil(ccy + rad + 1.0)));
+            for (int y = by0; y < by1; ++y) {
+                for (int x = bx0; x < bx1; ++x) {
+                    double dx = (x + 0.5) - ccx, dy = (y + 0.5) - ccy;
+                    double cov = std::clamp(rad - std::sqrt(dx * dx + dy * dy) + 0.5, 0.0, 1.0);
+                    if (cov > 0.0) blend(c.pixels()[static_cast<size_t>(y) * W + x], r, g, b, a * cov);
+                }
+            }
+        };
+        auto discD = [&](double dx, double dy, double rr, uint8_t r, uint8_t g, uint8_t b, double a) {
+            disc(cx + dx * s, cy + dy * s, rr, r, g, b, a);
+        };
+
+        // Bloom: a wide + tight radial falloff blended per pixel (smooth, no banding).
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                double dx = ((x + 0.5) - cx) / s, dy = ((y + 0.5) - cy) / s;
+                double r = std::sqrt(dx * dx + dy * dy);
+                if (r >= DOT_BLOOM_R) continue;
+                double t = r / DOT_BLOOM_R;
+                double wide = 0.52 * std::pow(1.0 - t, 2.3);
+                double tight = (r < 6.5) ? 0.38 * std::pow(1.0 - r / 6.5, 2.8) : 0.0;
+                double a = 1.0 - (1.0 - wide) * (1.0 - tight);
+                if (a > 0.002) blend(c.pixels()[static_cast<size_t>(y) * W + x], 255, 44, 34, a);
+            }
+        }
+
+        // Small glossy bead: sticker ring, deep rim, red body, lit centre, specular highlight.
+        discD(0.0, 0.0, DOT_RING_R, 0xF6, 0xF6, 0xF3, 1.0);
+        discD(0.0, 0.0, DOT_RIM_R, 0x9E, 0x11, 0x14, 1.0);
+        discD(0.0, 0.0, DOT_BODY_R, 0xE8, 0x26, 0x2A, 1.0);
+        discD(-0.22, -0.26, DOT_LIT_R, 0xFF, 0x4A, 0x45, 1.0);
+        discD(-0.75, -0.88, DOT_SPEC_R, 255, 214, 205, 230.0 / 255.0);
+    }
+
     // Lazily cached hardware cursor bank so repeated bend states cost ZERO re-rasterization
     static bool apply(bool hidden, CursorStyle style = CursorStyle::CatnipWand, int qx = 0, int qy = 0) {
         if (style == CursorStyle::SystemNative) {
@@ -272,10 +366,16 @@ public:
 
         HICON tmpl = nullptr;
         if (hidden) {
-            if (!cache().hiddenTmpl) {
-                cache().hiddenTmpl = createTemplate(size, true, 0.0, 0.0);
+            // One invisible template per shape family so the cached hotspot always matches the style.
+            HICON& slot = (style == CursorStyle::RedDot) ? cache().hiddenDotTmpl : cache().hiddenTmpl;
+            if (!slot) slot = createTemplate(size, true, 0.0, 0.0, style);
+            tmpl = slot;
+        } else if (style == CursorStyle::RedDot) {
+            // Static shape: no bend states needed, one cached icon serves all cursor IDs.
+            if (!cache().redDotTmpl) {
+                cache().redDotTmpl = createTemplate(size, false, 0.0, 0.0, CursorStyle::RedDot);
             }
-            tmpl = cache().hiddenTmpl;
+            tmpl = cache().redDotTmpl;
         } else {
             qx = std::clamp(qx, -QX_HALF, QX_HALF);
             qy = std::clamp(qy, -QY_HALF, QY_HALF);
@@ -283,7 +383,7 @@ public:
             if (!cache().bendTmpl[idx]) {
                 double bx = static_cast<double>(qx) / QX_HALF;
                 double by = static_cast<double>(qy) / QY_HALF;
-                cache().bendTmpl[idx] = createTemplate(size, false, bx, by);
+                cache().bendTmpl[idx] = createTemplate(size, false, bx, by, style);
             }
             tmpl = cache().bendTmpl[idx];
         }
@@ -304,6 +404,8 @@ public:
     static void cleanupCache() {
         auto& ca = cache();
         if (ca.hiddenTmpl) { DestroyIcon(ca.hiddenTmpl); ca.hiddenTmpl = nullptr; }
+        if (ca.hiddenDotTmpl) { DestroyIcon(ca.hiddenDotTmpl); ca.hiddenDotTmpl = nullptr; }
+        if (ca.redDotTmpl) { DestroyIcon(ca.redDotTmpl); ca.redDotTmpl = nullptr; }
         for (auto& h : ca.bendTmpl) {
             if (h) { DestroyIcon(h); h = nullptr; }
         }
@@ -314,6 +416,8 @@ private:
     struct CursorBank {
         int size = 0;
         HICON hiddenTmpl = nullptr;
+        HICON hiddenDotTmpl = nullptr;
+        HICON redDotTmpl = nullptr;
         std::array<HICON, QX_CNT * QY_CNT> bendTmpl{};
     };
 
@@ -322,7 +426,8 @@ private:
         return bank;
     }
 
-    static HICON createTemplate(int size, bool hidden, double bx, double by) {
+    static HICON createTemplate(int size, bool hidden, double bx, double by,
+                                CursorStyle style = CursorStyle::CatnipWand) {
         double unitScale = static_cast<double>(size) / 32.0;
 
         BITMAPV5HEADER bi{};
@@ -350,7 +455,11 @@ private:
         if (!hidden) {
             Canvas2D canvas;
             canvas.resize(size, size, static_cast<uint32_t*>(bits));
-            drawCatnipWand(canvas, 0.0, 0.0, unitScale, bx, by);
+            if (style == CursorStyle::RedDot) {
+                drawRedDot(canvas, 0.0, 0.0, unitScale);
+            } else {
+                drawCatnipWand(canvas, 0.0, 0.0, unitScale, bx, by);
+            }
 
             // Convert premultiplied BGRA to straight BGRA expected by Windows cursor alpha channel
             auto* px = static_cast<uint32_t*>(bits);
@@ -374,8 +483,11 @@ private:
             return nullptr;
         }
 
-        DWORD hotX = static_cast<DWORD>(std::clamp(static_cast<int>(std::lround(HOT_X * unitScale)), 0, size - 1));
-        DWORD hotY = static_cast<DWORD>(std::clamp(static_cast<int>(std::lround(HOT_Y * unitScale)), 0, size - 1));
+        const bool isDot = (style == CursorStyle::RedDot);
+        DWORD hotX = static_cast<DWORD>(std::clamp(
+            static_cast<int>(std::lround((isDot ? DOT_HOT_X : HOT_X) * unitScale)), 0, size - 1));
+        DWORD hotY = static_cast<DWORD>(std::clamp(
+            static_cast<int>(std::lround((isDot ? DOT_HOT_Y : HOT_Y) * unitScale)), 0, size - 1));
         ICONINFO info{};
         info.fIcon = FALSE;
         info.xHotspot = hotX;

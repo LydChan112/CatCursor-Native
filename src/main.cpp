@@ -7,6 +7,8 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <objbase.h>
 #include <psapi.h>
 
 #include "canvas2d.h"
@@ -33,6 +35,7 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "ole32.lib")
 
 namespace {
 
@@ -40,6 +43,7 @@ constexpr UINT IDI_APPICON = 101;
 constexpr UINT WM_APP_TRAY  = WM_APP + 1;
 constexpr UINT WM_APP_MOUSE = WM_APP + 2;
 constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
+constexpr UINT WM_APP_DOT_MOVE = WM_APP + 4;
 
 constexpr UINT IDM_COAT_BLACK  = 1001;
 constexpr UINT IDM_COAT_ORANGE = 1002;
@@ -52,6 +56,7 @@ constexpr UINT IDM_FPS_60      = 1016;
 constexpr UINT IDM_FPS_30      = 1017;
 constexpr UINT IDM_CUR_CATNIP     = 1030;
 constexpr UINT IDM_CUR_NATIVE     = 1031;
+constexpr UINT IDM_CUR_REDDOT     = 1032;
 constexpr UINT IDM_AUTO_FS        = 1035;
 constexpr UINT IDM_AUTOSTART      = 1036;
 constexpr UINT IDM_TOGGLE         = 1020;
@@ -94,6 +99,101 @@ std::wstring getExeDir() {
     std::wstring p = getExePath();
     size_t pos = p.find_last_of(L"\\/");
     return (pos == std::wstring::npos) ? L"." : p.substr(0, pos);
+}
+
+// ---- Windows 11 tray icon visibility ----
+// Windows 11 puts every new notification-area icon in the "^" overflow by default. The placement is
+// one DWORD, IsPromoted, in the icon's own key under HKCU\Control Panel\NotifyIconSettings (unset =
+// hidden, 1 = on the taskbar, 0 = hidden by the user). After registering our icon we set a missing
+// IsPromoted to 1 once; an existing value (including the user's 0) is never touched.
+constexpr UINT kTrayIconUid = 1;
+
+std::wstring normalizePathForCompare(std::wstring p) {
+    while (!p.empty() && (p.front() == L' ' || p.front() == L'"')) p.erase(p.begin());
+    while (!p.empty() && (p.back() == L' ' || p.back() == L'"' || p.back() == L'\\')) p.pop_back();
+    if (p.rfind(L"\\\\?\\", 0) == 0) p.erase(0, 4);
+    for (auto& ch : p) {
+        if (ch == L'/') ch = L'\\';
+        else if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    return p;
+}
+
+// Explorer may store a known folder's GUID at the start of ExecutablePath (e.g. {6D809377-...}\...).
+bool expandKnownFolderGuidPrefix(std::wstring& value) {
+    if (value.empty() || value[0] != L'{') return true;
+    size_t close = value.find(L'}');
+    if (close == std::wstring::npos) return true;
+    GUID guid{};
+    if (FAILED(CLSIDFromString(value.substr(0, close + 1).c_str(), &guid))) return true;
+    PWSTR folder = nullptr;
+    if (FAILED(SHGetKnownFolderPath(guid, 0, nullptr, &folder)) || !folder) return false;
+    std::wstring expanded(folder);
+    CoTaskMemFree(folder);
+    expanded.append(value, close + 1, std::wstring::npos);
+    value.swap(expanded);
+    return true;
+}
+
+bool matchesOwnExecutable(const std::wstring& storedExe) {
+    std::wstring value = storedExe;
+    if (!expandKnownFolderGuidPrefix(value)) return false;
+    return normalizePathForCompare(value) == normalizePathForCompare(getExePath());
+}
+
+bool readRegString(HKEY key, const wchar_t* name, std::wstring& out) {
+    DWORD type = 0, cb = 0;
+    if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &cb) != ERROR_SUCCESS ||
+        type != REG_SZ || cb < sizeof(wchar_t)) return false;
+    out.resize(cb / sizeof(wchar_t));
+    DWORD got = cb;
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(out.data()), &got) != ERROR_SUCCESS) return false;
+    if (!out.empty() && out.back() == L'\0') out.pop_back();
+    return true;
+}
+
+DWORD WINAPI promoteTrayIconProc(LPVOID) {
+    // Explorer writes the icon's settings key while adding the icon; a value written too early is not
+    // picked up, so look a few times over ~10 seconds and write IsPromoted=1 only once it is missing.
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        Sleep(attempt == 0 ? 2500u : 1000u);
+        HKEY root = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &root) != ERROR_SUCCESS) {
+            return 0; // no such key (Windows 10, or an icon has never been added)
+        }
+        bool foundOurs = false;
+        for (DWORD i = 0;; ++i) {
+            wchar_t subName[256];
+            DWORD cch = static_cast<DWORD>(std::size(subName));
+            if (RegEnumKeyExW(root, i, subName, &cch, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            HKEY sub = nullptr;
+            if (RegOpenKeyExW(root, subName, 0, KEY_READ, &sub) != ERROR_SUCCESS) continue;
+            std::wstring storedExe;
+            if (readRegString(sub, L"ExecutablePath", storedExe) && matchesOwnExecutable(storedExe)) {
+                DWORD uid = 0, uidCb = sizeof(uid), uidType = 0;
+                bool uidOk = (RegQueryValueExW(sub, L"UID", nullptr, &uidType, reinterpret_cast<BYTE*>(&uid), &uidCb) == ERROR_SUCCESS &&
+                              uidType == REG_DWORD);
+                if (!uidOk || uid == kTrayIconUid) {
+                    foundOurs = true;
+                    DWORD existing = 0, existingCb = sizeof(existing), existingType = 0;
+                    if (RegQueryValueExW(sub, L"IsPromoted", nullptr, &existingType,
+                                         reinterpret_cast<BYTE*>(&existing), &existingCb) == ERROR_FILE_NOT_FOUND) {
+                        HKEY writable = nullptr;
+                        if (RegOpenKeyExW(root, subName, 0, KEY_SET_VALUE, &writable) == ERROR_SUCCESS) {
+                            DWORD one = 1;
+                            RegSetValueExW(writable, L"IsPromoted", 0, REG_DWORD,
+                                           reinterpret_cast<const BYTE*>(&one), sizeof(one));
+                            RegCloseKey(writable);
+                        }
+                    }
+                }
+            }
+            RegCloseKey(sub);
+        }
+        RegCloseKey(root);
+        if (foundOurs) return 0; // either we set it or the user already has a choice: never touch it again
+    }
+    return 0;
 }
 
 // ---- Auto-start (per-user HKCU Run key; registry value only, no files written) ----
@@ -479,6 +579,7 @@ struct App {
     cat::RasterScratch sharedScratch;
     LayeredSprite catWin;
     LayeredSprite yarnWin;
+    LayeredSprite dotWin; // red-dot pointer overlay (below catWin so the cat occludes it)
     cat::CatRig rig;
     std::unique_ptr<cat::CatController> ctrl;
     cat::YarnBall yarn;
@@ -526,6 +627,15 @@ struct App {
     int wandQx = 0, wandQy = 0;
     double wandLastSwapMs = 0.0;
 
+    // Red-dot overlay window state
+    bool redDotOverlayHidden = false; // hidden while dragging, same as the wand pointer
+    bool redDotCursorApplied = false; // system cursors are currently the transparent icon
+    bool redDotMovePosted = false;    // a WM_APP_DOT_MOVE is already queued
+    bool redDotShown = false;
+    POINT redDotLastPos{};
+    int redDotTexPx = 0;
+    double redDotTexScale = -1.0;
+
     // Timing & FPS stats
     double lastTickMs = 0.0;
     double lastMoveMs = 0.0;
@@ -542,7 +652,7 @@ struct App {
     std::wstring prefsPath() const { return getExeDir() + L"\\preferences.txt"; }
 
     void loadPrefs() {
-        std::ifstream f(prefsPath());
+        std::ifstream f(prefsPath().c_str());
         if (!f) return;
         std::string c;
         int s = 0;
@@ -559,7 +669,8 @@ struct App {
                 fpsCap = fc;
             }
             int cs = 0;
-            if (f >> cs && (cs == 0 || cs == 1)) {
+            if (f >> cs && cs >= static_cast<int>(cat::CursorStyle::CatnipWand) &&
+                cs <= static_cast<int>(cat::CursorStyle::RedDot)) {
                 cursorStyle = static_cast<cat::CursorStyle>(cs);
             }
             int af = 1;
@@ -570,7 +681,7 @@ struct App {
     }
 
     void savePrefs() const {
-        std::ofstream f(prefsPath(), std::ios::trunc);
+        std::ofstream f(prefsPath().c_str(), std::ios::trunc);
         if (!f) return;
         const char* coatStr = (coat == cat::CatCoat::Orange) ? "orange"
                             : (coat == cat::CatCoat::Black)  ? "black"
@@ -580,7 +691,14 @@ struct App {
           << (autoPauseFullscreen ? 1 : 0) << "\n";
     }
 
+    void hideRedDotOverlay() {
+        if (dotWin.visible()) dotWin.hide(false);
+        redDotShown = false;
+    }
+
     void restoreCursor() {
+        hideRedDotOverlay();
+        redDotCursorApplied = false;
         if (activeEvent && WaitForSingleObject(activeEvent, 0) == WAIT_OBJECT_0) {
             if (cat::LaserCursor::restore()) {
                 ResetEvent(activeEvent);
@@ -594,9 +712,62 @@ struct App {
             restoreCursor();
             return true;
         }
+        if (cursorStyle == cat::CursorStyle::RedDot) {
+            // The system cursor is always the transparent template; the visible dot is drawn by
+            // dotWin, which sits below the cat window so the cat's opaque pixels occlude it.
+            redDotOverlayHidden = hidden;
+            if (hidden) hideRedDotOverlay();
+            if (!guardProc || WaitForSingleObject(guardProc, 0) == WAIT_OBJECT_0) return false;
+            SetEvent(activeEvent);
+            redDotCursorApplied = cat::LaserCursor::apply(true, cursorStyle, 0, 0);
+            if (redDotCursorApplied && !hidden) updateRedDotOverlay();
+            return redDotCursorApplied;
+        }
+        redDotOverlayHidden = false;
+        redDotCursorApplied = false;
+        hideRedDotOverlay();
         if (!guardProc || WaitForSingleObject(guardProc, 0) == WAIT_OBJECT_0) return false;
         SetEvent(activeEvent);
         return cat::LaserCursor::apply(hidden, cursorStyle, wandQx, wandQy);
+    }
+
+    // Paints / positions the red-dot overlay at the real cursor position. Called on every mouse
+    // move (via WM_APP_DOT_MOVE) and every frame; cheap no-op when nothing changed.
+    void updateRedDotOverlay() {
+        if (selfTest || closing || suspended || !drawn ||
+            cursorStyle != cat::CursorStyle::RedDot || redDotOverlayHidden || dragging ||
+            !redDotCursorApplied) {
+            hideRedDotOverlay();
+            return;
+        }
+        POINT pt{};
+        if (!GetCursorPos(&pt)) return;
+        updateMonitorFor(pt);
+        int px = std::max(24, static_cast<int>(std::lround(cat::LaserCursor::DOT_BOX_DIP * dpiScale)));
+        bool regenerated = false;
+        if (px != redDotTexPx || dpiScale != redDotTexScale || !dotWin.bits()) {
+            dotWin.ensureSize(px, px);
+            if (!dotWin.bits()) return;
+            std::memset(dotWin.bits(), 0, static_cast<size_t>(px) * px * 4);
+            auto& dc = dotWin.canvas();
+            dc.resetState();
+            cat::LaserCursor::drawRedDot(dc, 0.0, 0.0, static_cast<double>(px) / cat::LaserCursor::DOT_BOX_DIP);
+            redDotTexPx = px;
+            redDotTexScale = dpiScale;
+            regenerated = true;
+        }
+        bool wasVisible = dotWin.visible();
+        bool needPresent = regenerated || !wasVisible || !redDotShown ||
+                           pt.x != redDotLastPos.x || pt.y != redDotLastPos.y;
+        if (!needPresent) return; // nothing moved and the texture did not change
+        dotWin.present(pt.x - px / 2, pt.y - px / 2, 255);
+        redDotShown = true;
+        redDotLastPos = pt;
+        if (!wasVisible) {
+            // Freshly shown topmost window: re-assert the stacking order dot < cat < yarn.
+            catWin.ensureTopmost();
+            if (yarnActive) yarnWin.ensureTopmost();
+        }
     }
 
     bool isWandSettling() const {
@@ -677,18 +848,22 @@ struct App {
         Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
-    void addTrayIcon() {
+    bool addTrayIcon(DWORD* errorOut = nullptr) {
+        if (nid.hIcon) { DestroyIcon(nid.hIcon); nid.hIcon = nullptr; }
         nid = {};
         nid.cbSize = sizeof(nid);
         nid.hWnd = msgHwnd;
-        nid.uID = 1;
+        nid.uID = kTrayIconUid;
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
                                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
         if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         wcsncpy_s(nid.szTip, L"猫猫光标", _TRUNCATE);
+        SetLastError(0);
         trayAdded = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
+        if (errorOut) *errorOut = trayAdded ? 0 : GetLastError();
+        return trayAdded;
     }
 
     void removeTrayIcon() {
@@ -719,6 +894,7 @@ struct App {
         HMENU curMenu = CreatePopupMenu();
         if (curMenu) {
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::CatnipWand   ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_CATNIP, L"绿色逗猫棒");
+            AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::RedDot       ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_REDDOT, L"红点");
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::SystemNative ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_NATIVE, L"保留系统指针");
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(curMenu), L"指针样式");
         }
@@ -983,9 +1159,10 @@ struct App {
             }
         }
 
-        // Periodically reaffirm topmost Z-order (lightweight, every 1.5s)
+        // Periodically reaffirm topmost Z-order: dot (bottom) < cat < yarn (top).
         if (now - lastTopmostMs > 1500.0) {
             lastTopmostMs = now;
+            if (dotWin.visible()) dotWin.ensureTopmost();
             catWin.ensureTopmost();
             if (yarnActive) yarnWin.ensureTopmost();
         }
@@ -996,6 +1173,7 @@ struct App {
                 applyCursor(false);
             }
         }
+        updateRedDotOverlay();
     }
 
     bool installMouseHook();
@@ -1071,11 +1249,22 @@ struct App {
 };
 
 LRESULT CALLBACK mouseHookProc(int code, WPARAM wParam, LPARAM lParam) {
-    if (code >= 0 && g_app && !g_app->suspended && !g_app->closing && wParam != WM_MOUSEMOVE) {
-        const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-        int delta = static_cast<short>(HIWORD(ms->mouseData));
-        g_app->mouseRing.push({static_cast<UINT>(wParam), ms->pt, delta});
-        PostMessageW(g_app->msgHwnd, WM_APP_MOUSE, 0, 0);
+    if (code >= 0 && g_app && !g_app->suspended && !g_app->closing) {
+        if (wParam == WM_MOUSEMOVE) {
+            // Wake the overlay immediately so the red dot tracks the pointer even when the cat
+            // animation is idling at 30 Hz. Coalesce: one queued move message fetches the latest
+            // cursor position when it is handled.
+            if (g_app->cursorStyle == cat::CursorStyle::RedDot && !g_app->redDotMovePosted) {
+                if (PostMessageW(g_app->msgHwnd, WM_APP_DOT_MOVE, 0, 0)) {
+                    g_app->redDotMovePosted = true;
+                }
+            }
+        } else {
+            const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+            int delta = static_cast<short>(HIWORD(ms->mouseData));
+            g_app->mouseRing.push({static_cast<UINT>(wParam), ms->pt, delta});
+            PostMessageW(g_app->msgHwnd, WM_APP_MOUSE, 0, 0);
+        }
     }
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }
@@ -1123,7 +1312,16 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_APP_MOUSE:
-            if (g_app) g_app->handleMouseEvents(nowMs());
+            if (g_app) {
+                g_app->handleMouseEvents(nowMs());
+                g_app->updateRedDotOverlay();
+            }
+            return 0;
+        case WM_APP_DOT_MOVE:
+            if (g_app) {
+                g_app->redDotMovePosted = false;
+                g_app->updateRedDotOverlay();
+            }
             return 0;
         case WM_APP_GUARD_DEAD:
             if (g_app && !g_app->closing) {
@@ -1151,6 +1349,11 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case IDM_FPS_30:      g_app->fpsCap = 30;   g_app->savePrefs(); break;
                     case IDM_CUR_CATNIP:
                         g_app->cursorStyle = cat::CursorStyle::CatnipWand;
+                        g_app->savePrefs();
+                        if (!g_app->suspended && g_app->drawn) g_app->applyCursor(g_app->dragging);
+                        break;
+                    case IDM_CUR_REDDOT:
+                        g_app->cursorStyle = cat::CursorStyle::RedDot;
                         g_app->savePrefs();
                         if (!g_app->suspended && g_app->drawn) g_app->applyCursor(g_app->dragging);
                         break;
@@ -1315,7 +1518,7 @@ int runRenderCursors(const std::wstring& outPath) {
     }
 
     // Verify 48x48 bounding box at neutral AND extreme bend states (confirm zero clipping inside 48x48!)
-    std::ofstream f(getExeDir() + L"\\build\\wand_bbox.txt", std::ios::trunc);
+    std::ofstream f((getExeDir() + L"\\build\\wand_bbox.txt").c_str(), std::ios::trunc);
     for (double by : {-1.0, 0.0, 1.0}) {
         for (double bx : {-1.0, 0.0, 1.0}) {
             cat::Canvas2D c48;
@@ -1335,6 +1538,29 @@ int runRenderCursors(const std::wstring& outPath) {
             f << "b=(" << bx << "," << by << ") bbox=(" << minX << "," << minY << ")..(" << maxX << "," << maxY
               << ") W=" << (maxX - minX + 1) << " H=" << (maxY - minY + 1)
               << (clipped ? " CLIPPED!" : " ok") << "\n";
+        }
+    }
+    return savePremulBgraAsPng(outPath, c.pixels(), W, H, false) ? 0 : 1;
+}
+
+int runRenderRedDot(const std::wstring& outPath) {
+    // 2x2 light/dark checkerboard at 8x zoom (32x32 logical -> 256x256 cell) to judge contrast.
+    constexpr int CELL = 256;
+    constexpr int W = CELL * 2, H = CELL * 2;
+    cat::Canvas2D c;
+    c.resize(W, H, nullptr);
+    c.clear();
+
+    for (int row = 0; row < 2; ++row) {
+        for (int col = 0; col < 2; ++col) {
+            double x0 = col * CELL, y0 = row * CELL;
+            bool dark = ((row + col) & 1) == 1;
+            c.setFillStyle(dark ? cat::RGBA::fromHex(0x2B2D30) : cat::RGBA::fromHex(0xF3F4F6));
+            c.beginPath();
+            c.moveTo(x0, y0); c.lineTo(x0 + CELL, y0); c.lineTo(x0 + CELL, y0 + CELL); c.lineTo(x0, y0 + CELL);
+            c.closePath(); c.fill();
+
+            cat::LaserCursor::drawRedDot(c, x0, y0, 8.0);
         }
     }
     return savePremulBgraAsPng(outPath, c.pixels(), W, H, false) ? 0 : 1;
@@ -1428,6 +1654,23 @@ int runSelfTest(HINSTANCE hInst) {
     DWORD gdiAfter = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
     DWORD usrAfter = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
 
+    // Verify the red-dot cursor rasterizes an opaque red core across its centre hotspot,
+    // with fully transparent corners (halo never reaches the 32x32 logical edge).
+    bool redDotOk = false;
+    {
+        cat::Canvas2D c48;
+        c48.resize(48, 48, nullptr);
+        c48.clear();
+        cat::LaserCursor::drawRedDot(c48, 0.0, 0.0, 48.0 / 32.0);
+        uint32_t core = c48.pixels()[24 * 48 + 24]; // logical (16,16) -> physical (24,24)
+        uint32_t corner = c48.pixels()[0];
+        uint32_t ca = (core >> 24) & 0xFFu;
+        uint32_t cr = (core >> 16) & 0xFFu;
+        uint32_t cg = (core >> 8) & 0xFFu;
+        uint32_t cb = core & 0xFFu;
+        redDotOk = (ca == 255 && cr >= 200 && cg <= 120 && cb <= 120 && ((corner >> 24) == 0));
+    }
+
     // Verify fullscreen detection (borderless fullscreen -> true, normal window & sprite window -> false)
     bool fsTestOk = !isWindowFullscreen(app.catWin.hwnd());
     {
@@ -1457,7 +1700,7 @@ int runSelfTest(HINSTANCE hInst) {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
-    std::ofstream log(getExeDir() + L"\\test.log", std::ios::trunc);
+    std::ofstream log((getExeDir() + L"\\test.log").c_str(), std::ios::trunc);
     log << "status=ok"
         << " sprite=" << app.catWin.width() << "x" << app.catWin.height()
         << " dpi=" << app.dpiScale
@@ -1465,13 +1708,14 @@ int runSelfTest(HINSTANCE hInst) {
         << " click_through=" << (clickThrough ? "true" : "false")
         << " sleep_tier=" << sleepTier
         << " fs_detect=" << (fsTestOk ? "true" : "false")
+        << " reddot_ok=" << (redDotOk ? "true" : "false")
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
         << " user_delta=" << static_cast<long>(usrAfter - usrBefore)
         << " private_kb=" << (pmc.PrivateUsage / 1024)
         << " working_set_kb=" << (pmc.WorkingSetSize / 1024)
         << "\n";
 
-    if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk) return 3;
+    if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk || !redDotOk) return 3;
     return 0;
 }
 
@@ -1535,7 +1779,7 @@ int runBench(HINSTANCE hInst, int seconds) {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
-    std::ofstream log(getExeDir() + L"\\bench.log", std::ios::trunc);
+    std::ofstream log((getExeDir() + L"\\bench.log").c_str(), std::ios::trunc);
     log << "frames=" << frames
         << " avg_ms=" << avg
         << " p50_ms=" << p50
@@ -1580,6 +1824,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         freeArgs();
         return runRenderCursors(outPath);
     }
+    if (argc >= 3 && wcscmp(argv[1], L"--render-reddot") == 0) {
+        std::wstring outPath = argv[2];
+        freeArgs();
+        return runRenderRedDot(outPath);
+    }
     if (argc >= 2 && wcscmp(argv[1], L"--bench") == 0) {
         int sec = (argc >= 3) ? std::max(1, _wtoi(argv[2])) : 4;
         freeArgs();
@@ -1620,7 +1869,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     RegisterClassW(&sc);
 
     app.msgHwnd = CreateWindowExW(0, mc.lpszClassName, L"CatCursor", 0, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
-    if (!app.msgHwnd || !app.catWin.create(hInst, sc.lpszClassName) || !app.yarnWin.create(hInst, sc.lpszClassName)) {
+    if (!app.msgHwnd || !app.catWin.create(hInst, sc.lpszClassName) || !app.yarnWin.create(hInst, sc.lpszClassName) ||
+        !app.dotWin.create(hInst, sc.lpszClassName)) {
         CloseHandle(hReady);
         CloseHandle(app.activeEvent);
         CloseHandle(mutex);
@@ -1655,7 +1905,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         app.guardWaitThread = CreateThread(nullptr, 0, guardWatcherProc, &app, 0, nullptr);
     }
 
-    app.addTrayIcon();
+    DWORD trayErr = 0;
+    bool trayOk = app.addTrayIcon(&trayErr);
+    if (!trayOk) {
+        Sleep(250); // one retry in case Explorer is still starting up
+        trayOk = app.addTrayIcon(&trayErr);
+    }
+    if (!trayOk) {
+        wchar_t msg[512];
+        swprintf_s(msg, L"无法添加托盘图标（错误 %lu）。\n\n"
+                        L"请在资源管理器中直接双击 CatCursor.exe 运行。\n"
+                        L"从受限终端、沙盒或低权限环境启动时，Windows 会拒绝注册托盘图标。",
+                   trayErr);
+        MessageBoxW(nullptr, msg, L"CatCursor", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    // Windows 11 hides new tray icons in the "^" overflow; ask the shell to show ours on the taskbar.
+    HANDLE promoteThread = CreateThread(nullptr, 0, promoteTrayIconProc, nullptr, 0, nullptr);
+    if (promoteThread) CloseHandle(promoteThread);
     SetTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK, 500, nullptr);
 
     // High-resolution waitable timer (Windows 10 1803+ / Windows 11)
@@ -1732,6 +1999,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app.restoreCursor();
     cat::LaserCursor::cleanupCache();
     app.removeTrayIcon();
+    app.dotWin.destroy();
     app.yarnWin.destroy();
     app.catWin.destroy();
     if (app.guardWaitThread) { CloseHandle(app.guardWaitThread); }
