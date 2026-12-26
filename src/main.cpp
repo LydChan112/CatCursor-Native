@@ -57,6 +57,8 @@ constexpr UINT IDM_FPS_30      = 1017;
 constexpr UINT IDM_CUR_CATNIP     = 1030;
 constexpr UINT IDM_CUR_NATIVE     = 1031;
 constexpr UINT IDM_CUR_REDDOT     = 1032;
+constexpr UINT IDM_DOT_BLOOM      = 1033;
+constexpr UINT IDM_DOT_OUTLINE    = 1034;
 constexpr UINT IDM_AUTO_FS        = 1035;
 constexpr UINT IDM_AUTOSTART      = 1036;
 constexpr UINT IDM_TOGGLE         = 1020;
@@ -636,6 +638,10 @@ struct App {
     int redDotTexPx = 0;
     double redDotTexScale = -1.0;
 
+    // Red-dot appearance toggles (pointer style menu): bloom on by default, outline off by default.
+    bool redDotBloom = true;
+    bool redDotOutline = false;
+
     // Timing & FPS stats
     double lastTickMs = 0.0;
     double lastMoveMs = 0.0;
@@ -677,6 +683,14 @@ struct App {
             if (f >> af && (af == 0 || af == 1)) {
                 autoPauseFullscreen = (af != 0);
             }
+            int rb = 0;
+            if (f >> rb && (rb == 0 || rb == 1)) {
+                redDotBloom = (rb != 0);
+            }
+            int ro = 0;
+            if (f >> ro && (ro == 0 || ro == 1)) {
+                redDotOutline = (ro != 0);
+            }
         }
     }
 
@@ -688,7 +702,8 @@ struct App {
                                                              : "calico";
         f << coatStr << "\n"
           << sizeVal << "\n" << fpsCap << "\n" << static_cast<int>(cursorStyle) << "\n"
-          << (autoPauseFullscreen ? 1 : 0) << "\n";
+          << (autoPauseFullscreen ? 1 : 0) << "\n"
+          << (redDotBloom ? 1 : 0) << "\n" << (redDotOutline ? 1 : 0) << "\n";
     }
 
     void hideRedDotOverlay() {
@@ -731,6 +746,11 @@ struct App {
         return cat::LaserCursor::apply(hidden, cursorStyle, wandQx, wandQy);
     }
 
+    void invalidateRedDotTexture() {
+        redDotTexPx = 0;
+        redDotTexScale = -1.0;
+    }
+
     // Paints / positions the red-dot overlay at the real cursor position. Called on every mouse
     // move (via WM_APP_DOT_MOVE) and every frame; cheap no-op when nothing changed.
     void updateRedDotOverlay() {
@@ -751,7 +771,9 @@ struct App {
             std::memset(dotWin.bits(), 0, static_cast<size_t>(px) * px * 4);
             auto& dc = dotWin.canvas();
             dc.resetState();
-            cat::LaserCursor::drawRedDot(dc, 0.0, 0.0, static_cast<double>(px) / cat::LaserCursor::DOT_BOX_DIP);
+            cat::LaserCursor::drawRedDot(dc, 0.0, 0.0,
+                                         static_cast<double>(px) / cat::LaserCursor::DOT_BOX_DIP,
+                                         redDotBloom, redDotOutline);
             redDotTexPx = px;
             redDotTexScale = dpiScale;
             regenerated = true;
@@ -896,6 +918,9 @@ struct App {
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::CatnipWand   ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_CATNIP, L"绿色逗猫棒");
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::RedDot       ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_REDDOT, L"红点");
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::SystemNative ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_NATIVE, L"保留系统指针");
+            AppendMenuW(curMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(curMenu, MF_STRING | (redDotBloom   ? MF_CHECKED : MF_UNCHECKED), IDM_DOT_BLOOM,   L"红点泛光");
+            AppendMenuW(curMenu, MF_STRING | (redDotOutline ? MF_CHECKED : MF_UNCHECKED), IDM_DOT_OUTLINE, L"红点描边");
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(curMenu), L"指针样式");
         }
         HMENU fpsMenu = CreatePopupMenu();
@@ -1362,6 +1387,18 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_app->savePrefs();
                         g_app->restoreCursor();
                         break;
+                    case IDM_DOT_BLOOM:
+                        g_app->redDotBloom = !g_app->redDotBloom;
+                        g_app->savePrefs();
+                        g_app->invalidateRedDotTexture();
+                        g_app->updateRedDotOverlay();
+                        break;
+                    case IDM_DOT_OUTLINE:
+                        g_app->redDotOutline = !g_app->redDotOutline;
+                        g_app->savePrefs();
+                        g_app->invalidateRedDotTexture();
+                        g_app->updateRedDotOverlay();
+                        break;
                     case IDM_AUTO_FS:
                         g_app->autoPauseFullscreen = !g_app->autoPauseFullscreen;
                         g_app->savePrefs();
@@ -1544,9 +1581,12 @@ int runRenderCursors(const std::wstring& outPath) {
 }
 
 int runRenderRedDot(const std::wstring& outPath) {
-    // 2x2 light/dark checkerboard at 8x zoom (32x32 logical -> 256x256 cell) to judge contrast.
+    // 2x2 grid at 8x zoom (32x32 logical -> 256x256 cell), light/dark background checker.
+    // Order: [bloom on, no outline] [bloom on, outline] / [bloom off, no outline] [bloom off, outline].
     constexpr int CELL = 256;
     constexpr int W = CELL * 2, H = CELL * 2;
+    static constexpr bool kBloom[4]   = {true, true, false, false};
+    static constexpr bool kOutline[4] = {false, true, false, true};
     cat::Canvas2D c;
     c.resize(W, H, nullptr);
     c.clear();
@@ -1560,7 +1600,8 @@ int runRenderRedDot(const std::wstring& outPath) {
             c.moveTo(x0, y0); c.lineTo(x0 + CELL, y0); c.lineTo(x0 + CELL, y0 + CELL); c.lineTo(x0, y0 + CELL);
             c.closePath(); c.fill();
 
-            cat::LaserCursor::drawRedDot(c, x0, y0, 8.0);
+            int idx = row * 2 + col;
+            cat::LaserCursor::drawRedDot(c, x0, y0, 8.0, kBloom[idx], kOutline[idx]);
         }
     }
     return savePremulBgraAsPng(outPath, c.pixels(), W, H, false) ? 0 : 1;
@@ -1671,6 +1712,33 @@ int runSelfTest(HINSTANCE hInst) {
         redDotOk = (ca == 255 && cr >= 200 && cg <= 120 && cb <= 120 && ((corner >> 24) == 0));
     }
 
+    // The optional outline must paint an opaque off-white ring at ~3 DIP from the centre,
+    // while the default (outline off) leaves that same pixel non-opaque.
+    bool redDotOutlineOk = false;
+    {
+        cat::Canvas2D co;
+        co.resize(48, 48, nullptr);
+        co.clear();
+        cat::LaserCursor::drawRedDot(co, 0.0, 0.0, 48.0 / 32.0, true, true);
+        uint32_t ring = co.pixels()[24 * 48 + 28];
+        uint32_t ra = (ring >> 24) & 0xFFu;
+        uint32_t rr = (ring >> 16) & 0xFFu;
+        uint32_t rg = (ring >> 8) & 0xFFu;
+        uint32_t rb = ring & 0xFFu;
+
+        cat::Canvas2D cn;
+        cn.resize(48, 48, nullptr);
+        cn.clear();
+        cat::LaserCursor::drawRedDot(cn, 0.0, 0.0, 48.0 / 32.0, true, false);
+        uint32_t off = cn.pixels()[24 * 48 + 28];
+        uint32_t oa = (off >> 24) & 0xFFu;
+        uint32_t orr = (off >> 16) & 0xFFu;
+        uint32_t org = (off >> 8) & 0xFFu;
+        uint32_t orb = off & 0xFFu;
+        redDotOutlineOk = (ra == 255 && rr >= 230 && rg >= 230 && rb >= 225) &&
+                          !(oa == 255 && orr >= 230 && org >= 230 && orb >= 225);
+    }
+
     // Verify fullscreen detection (borderless fullscreen -> true, normal window & sprite window -> false)
     bool fsTestOk = !isWindowFullscreen(app.catWin.hwnd());
     {
@@ -1709,13 +1777,14 @@ int runSelfTest(HINSTANCE hInst) {
         << " sleep_tier=" << sleepTier
         << " fs_detect=" << (fsTestOk ? "true" : "false")
         << " reddot_ok=" << (redDotOk ? "true" : "false")
+        << " reddot_outline_ok=" << (redDotOutlineOk ? "true" : "false")
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
         << " user_delta=" << static_cast<long>(usrAfter - usrBefore)
         << " private_kb=" << (pmc.PrivateUsage / 1024)
         << " working_set_kb=" << (pmc.WorkingSetSize / 1024)
         << "\n";
 
-    if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk || !redDotOk) return 3;
+    if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk || !redDotOk || !redDotOutlineOk) return 3;
     return 0;
 }
 

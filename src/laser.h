@@ -50,10 +50,11 @@ public:
     static constexpr double DOT_HOT_X = DOT_CX;
     static constexpr double DOT_HOT_Y = DOT_CY;
 
-    // Flat red dot + soft bloom, no outline and no gloss (all radii in DIP, centred on DOT_CX/DOT_CY).
-    static constexpr double DOT_BODY_R  = 2.70;  // solid red body
-    static constexpr double DOT_BLOOM_R = 14.0;  // bloom fades out at this radius
-    static constexpr double DOT_BOX_DIP = 32.0;  // logical overlay box (hides all bloom tips)
+    // Flat red dot + optional bloom/outline, no gloss (all radii in DIP, centred on DOT_CX/DOT_CY).
+    static constexpr double DOT_BODY_R    = 2.70;  // solid red body
+    static constexpr double DOT_OUTLINE_R = 3.50;  // optional warm off-white sticker outline
+    static constexpr double DOT_BLOOM_R   = 14.0;  // bloom fades out at this radius
+    static constexpr double DOT_BOX_DIP   = 32.0;  // logical overlay box (hides all bloom tips)
 
     // SPI_SETCURSORS reloads the user's cursor scheme cleanly without touching registry.
     static bool restore() {
@@ -276,11 +277,13 @@ public:
         c.restore();
     }
 
-    // Draws the small flat red dot centred on (ox + DOT_CX*s, oy + DOT_CY*s), with a smooth
-    // bloom glow. Works on premultiplied BGRA pixels already in the canvas (source-over), so the
-    // same routine serves both the transparent overlay window and the preview/self-test images.
+    // Draws the small flat red dot centred on (ox + DOT_CX*s, oy + DOT_CY*s). `bloom` adds the
+    // soft radial glow; `outline` adds the warm off-white sticker ring. Works on premultiplied
+    // BGRA pixels already in the canvas (source-over), so the same routine serves both the
+    // transparent overlay window and the preview/self-test images.
     // `s` is pixels per DIP; a DOT_BOX_DIP x DOT_BOX_DIP logical box must fit in the canvas.
-    static void drawRedDot(Canvas2D& c, double ox, double oy, double unitScale) {
+    static void drawRedDot(Canvas2D& c, double ox, double oy, double unitScale,
+                           bool bloom = true, bool outline = false) {
         if (!c.pixels() || unitScale <= 0.0) return;
         const int W = c.width(), H = c.height();
         const double s = unitScale;
@@ -328,20 +331,25 @@ public:
         };
 
         // Bloom: a wide + tight radial falloff blended per pixel (smooth, no banding).
-        for (int y = y0; y < y1; ++y) {
-            for (int x = x0; x < x1; ++x) {
-                double dx = ((x + 0.5) - cx) / s, dy = ((y + 0.5) - cy) / s;
-                double r = std::sqrt(dx * dx + dy * dy);
-                if (r >= DOT_BLOOM_R) continue;
-                double t = r / DOT_BLOOM_R;
-                double wide = 0.52 * std::pow(1.0 - t, 2.3);
-                double tight = (r < 6.5) ? 0.38 * std::pow(1.0 - r / 6.5, 2.8) : 0.0;
-                double a = 1.0 - (1.0 - wide) * (1.0 - tight);
-                if (a > 0.002) blend(c.pixels()[static_cast<size_t>(y) * W + x], 255, 44, 34, a);
+        if (bloom) {
+            for (int y = y0; y < y1; ++y) {
+                for (int x = x0; x < x1; ++x) {
+                    double dx = ((x + 0.5) - cx) / s, dy = ((y + 0.5) - cy) / s;
+                    double r = std::sqrt(dx * dx + dy * dy);
+                    if (r >= DOT_BLOOM_R) continue;
+                    double t = r / DOT_BLOOM_R;
+                    double wide = 0.52 * std::pow(1.0 - t, 2.3);
+                    double tight = (r < 6.5) ? 0.38 * std::pow(1.0 - r / 6.5, 2.8) : 0.0;
+                    double a = 1.0 - (1.0 - wide) * (1.0 - tight);
+                    if (a > 0.002) blend(c.pixels()[static_cast<size_t>(y) * W + x], 255, 44, 34, a);
+                }
             }
         }
 
-        // Flat, matte red dot: solid body + bloom only (no outline, no gloss/specular).
+        // Optional warm off-white sticker outline behind the red body.
+        if (outline) discD(0.0, 0.0, DOT_OUTLINE_R, 0xF6, 0xF6, 0xF3, 1.0);
+
+        // Flat, matte red dot: solid body only (no gloss/specular).
         discD(0.0, 0.0, DOT_BODY_R, 0xE8, 0x26, 0x2A, 1.0);
     }
 
