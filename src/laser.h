@@ -18,7 +18,7 @@ enum class CursorStyle : int {
 
 // Pure Win32 + software AA pointer cursors:
 //   CatnipWand -> green wire cat teaser wand with 2D elastic spring-bend cache
-//   RedDot     -> small glossy red bead + soft bloom, drawn into a click-through overlay window
+//   RedDot     -> small flat red dot + soft bloom, drawn into a click-through overlay window
 //                 (the system cursor is a transparent template) so the cat window can occlude it
 // Zero GDI+, zero VRAM, zero registry writes, zero per-frame bitmap re-rasterization once cached.
 // Click hotspot stays pixel-locked at the upper-left fluffy tip across all bend states!
@@ -50,10 +50,8 @@ public:
     static constexpr double DOT_HOT_X = DOT_CX;
     static constexpr double DOT_HOT_Y = DOT_CY;
 
-    // Small glossy bead + soft bloom, no outline (all radii in DIP, centred on DOT_CX/DOT_CY).
-    static constexpr double DOT_BODY_R  = 2.70;  // bright red body
-    static constexpr double DOT_LIT_R   = 1.90;  // inner lit area
-    static constexpr double DOT_SPEC_R  = 0.65;  // specular highlight
+    // Flat red dot + soft bloom, no outline and no gloss (all radii in DIP, centred on DOT_CX/DOT_CY).
+    static constexpr double DOT_BODY_R  = 2.70;  // solid red body
     static constexpr double DOT_BLOOM_R = 14.0;  // bloom fades out at this radius
     static constexpr double DOT_BOX_DIP = 32.0;  // logical overlay box (hides all bloom tips)
 
@@ -278,7 +276,7 @@ public:
         c.restore();
     }
 
-    // Draws the small glossy red bead centred on (ox + DOT_CX*s, oy + DOT_CY*s), with a smooth
+    // Draws the small flat red dot centred on (ox + DOT_CX*s, oy + DOT_CY*s), with a smooth
     // bloom glow. Works on premultiplied BGRA pixels already in the canvas (source-over), so the
     // same routine serves both the transparent overlay window and the preview/self-test images.
     // `s` is pixels per DIP; a DOT_BOX_DIP x DOT_BOX_DIP logical box must fit in the canvas.
@@ -343,10 +341,8 @@ public:
             }
         }
 
-        // Small glossy bead, no outline: red body, lit centre, specular highlight.
+        // Flat, matte red dot: solid body + bloom only (no outline, no gloss/specular).
         discD(0.0, 0.0, DOT_BODY_R, 0xE8, 0x26, 0x2A, 1.0);
-        discD(-0.22, -0.26, DOT_LIT_R, 0xFF, 0x4A, 0x45, 1.0);
-        discD(-0.75, -0.88, DOT_SPEC_R, 255, 214, 205, 230.0 / 255.0);
     }
 
     // Lazily cached hardware cursor bank so repeated bend states cost ZERO re-rasterization
