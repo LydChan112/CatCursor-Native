@@ -50,9 +50,7 @@ public:
     static constexpr double DOT_HOT_X = DOT_CX;
     static constexpr double DOT_HOT_Y = DOT_CY;
 
-    // Small glossy bead + soft bloom (all radii in DIP, centred on DOT_CX/DOT_CY).
-    static constexpr double DOT_RING_R  = 3.50;  // warm off-white sticker ring
-    static constexpr double DOT_RIM_R   = 3.05;  // deep-red rim
+    // Small glossy bead + soft bloom, no outline (all radii in DIP, centred on DOT_CX/DOT_CY).
     static constexpr double DOT_BODY_R  = 2.70;  // bright red body
     static constexpr double DOT_LIT_R   = 1.90;  // inner lit area
     static constexpr double DOT_SPEC_R  = 0.65;  // specular highlight
@@ -345,9 +343,7 @@ public:
             }
         }
 
-        // Small glossy bead: sticker ring, deep rim, red body, lit centre, specular highlight.
-        discD(0.0, 0.0, DOT_RING_R, 0xF6, 0xF6, 0xF3, 1.0);
-        discD(0.0, 0.0, DOT_RIM_R, 0x9E, 0x11, 0x14, 1.0);
+        // Small glossy bead, no outline: red body, lit centre, specular highlight.
         discD(0.0, 0.0, DOT_BODY_R, 0xE8, 0x26, 0x2A, 1.0);
         discD(-0.22, -0.26, DOT_LIT_R, 0xFF, 0x4A, 0x45, 1.0);
         discD(-0.75, -0.88, DOT_SPEC_R, 255, 214, 205, 230.0 / 255.0);
